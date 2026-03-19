@@ -1,6 +1,6 @@
 # myhttpserver
 
-[![Build Wheel](https://github.com/sanbungi/myhttpserver/actions/workflows/build-wheel.yml/badge.svg)](https://github.com/sanbungi/myhttpserver/actions/workflows/build-wheel.yml)
+[![Build](https://github.com/sanbungi/myhttpserver/actions/workflows/build-wheel.yml/badge.svg)](https://github.com/sanbungi/myhttpserver/actions/workflows/build-wheel.yml)
 [![Pytest](https://github.com/sanbungi/myhttpserver/actions/workflows/pytest.yml/badge.svg)](https://github.com/sanbungi/myhttpserver/actions/workflows/pytest.yml)
 
 ## Overview
@@ -38,9 +38,9 @@ https://github.com/user-attachments/assets/1bb80d72-59de-4145-9ac2-824f96ec124c
 - [x] gzipレスポンス圧縮
 - [x] ETag生成
 - [x] HCLベース設定ファイル
-- [ ] Cookieの受け渡し、キャッシュ無効処理
-- [ ] ユーザー情報など、キャッシュされてはいけない場合があるため、詳細なテストを実施
-- [ ] ストリーミングによる分割レスポンス
+- [x] Cookieの受け渡し、キャッシュ無効処理
+- [x] ユーザー情報など、キャッシュされてはいけない場合があるため、詳細なテストを実施
+- [x] ストリーミングによる分割レスポンス
 - [ ] ルールベースのレート制限
 
 
