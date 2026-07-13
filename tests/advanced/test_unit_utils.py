@@ -18,6 +18,8 @@ from src.server.config_model import HeadersConfig
 from src.server.core import _resolve_tls_min_version
 from src.server.protocol import HttpError, HTTPRequest, HTTPResponse, parse_request
 from src.server.router import (
+    _apply_backend_headers,
+    _sanitize_proxy_path,
     apply_response_headers_from_config,
     build_server_file_path,
     find_best_route,
@@ -117,6 +119,42 @@ class TestProtocolResponse:
 
 class TestRouterHelpers:
     """RFC2616関連の URI/path 処理補助。"""
+
+    @pytest.mark.parametrize(
+        ("raw_path", "expected"),
+        [("install.php", "/install.php"), ("", "/"), ("//wiki", "/wiki")],
+    )
+    def test_proxy_path_always_has_leading_slash(self, raw_path, expected):
+        assert _sanitize_proxy_path(raw_path) == expected
+
+    def test_backend_header_expands_public_host(self):
+        request = HTTPRequest(
+            method="GET",
+            path="/",
+            version="HTTP/1.1",
+            remote_addr="203.0.113.10",
+            headers={"Host": "wiki.example.com"},
+            body=b"",
+        )
+        headers = {}
+
+        _apply_backend_headers(
+            headers,
+            HeadersConfig(
+                add={
+                    "Host": "$host",
+                    "X-Forwarded-Host": "$host",
+                    "X-Forwarded-For": "$remote_addr",
+                }
+            ),
+            request,
+        )
+
+        assert headers == {
+            "Host": "wiki.example.com",
+            "X-Forwarded-Host": "wiki.example.com",
+            "X-Forwarded-For": "203.0.113.10",
+        }
 
     def test_normalize_request_path_origin_form(self):
         assert normalize_request_path("/a/b/?q=1#frag") == "/a/b"

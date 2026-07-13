@@ -921,12 +921,14 @@ def _apply_backend_headers(
 
     変数展開:
       $remote_addr  → クライアントの IP アドレス
+      $host         → 受信した Host ヘッダー
     """
     if not headers_config:
         return
 
     variables = {
         "$remote_addr": request.remote_addr,
+        "$host": _get_header_case_insensitive(request.headers, "host", ""),
     }
 
     for name in headers_config.remove:
@@ -1209,6 +1211,8 @@ def _sanitize_proxy_path(path: str) -> str:
     """
     # '@' と '\\' を除去
     sanitized = path.replace("@", "").replace("\\", "/")
+    if not sanitized.startswith("/"):
+        sanitized = f"/{sanitized}"
     # 連続スラッシュを正規化
     while "//" in sanitized:
         sanitized = sanitized.replace("//", "/")
