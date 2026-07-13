@@ -5,28 +5,23 @@
 
 ## Overview
 
+HTTPの学習を目的にしたサーバー実装。
 
-実装は理解しやすい構造とHTTP仕様の正しさを重視しつつ、実用的な性能も維持することを目標にしています。
+プロトコルのコア部分と、NginxのようなConfig機能を実装。
 
-**主な特徴**
+実運用サイトとしてインターネットの攻撃パケットを受ける実験中。
 
-- asyncio + マルチコア処理による並行処理
-- コアあたり約2kリクエスト/秒の処理能力
-- Webサーバーとして必要な基本コンポーネントを実装
-- 実際のWebサイトとして[試験運用](myhttp.nanora.work/)しています。
-- RFC2616 / RFC7231 / RFC7232 を参考に設計
+RFC2616 RFC7231 RFC7232を理解した上で実装。
 
-すべてのHTTP仕様を完全に満たしているわけではありませんが、RFC準拠を目標として継続的に改善を行っています。
+コアあたり約2kリクエスト/秒の処理能力
 
 ## Demo
 
 https://github.com/user-attachments/assets/1bb80d72-59de-4145-9ac2-824f96ec124c
 
-
-
 ## Features
 
-シンプルな構造を維持しつつ、Webサーバーとして必要な基本機能を提供します。
+Webサーバーとして必要な基本機能を提供します。
 
 主な機能:
 
@@ -44,11 +39,9 @@ https://github.com/user-attachments/assets/1bb80d72-59de-4145-9ac2-824f96ec124c
 - [ ] ルールベースのレート制限
 
 
-HTTPサーバーの基本コンポーネントを理解しやすい形で実装することを重視しています。
+## Develop
 
-## Quick Start
-
-このプロジェクトでは Pythonパッケージ管理に uv を使用しています。
+パッケージ管理に uv を使用しています。
 
 ```bash
 # 未インストールの場合
@@ -71,8 +64,6 @@ uv run pytest tests --server-mode=config-http
 
 リクエストは以下の処理フローで処理されます。
 
-処理途中でエラーが発生した場合は **HTTP 500** を返します。
-
 ![server_flow_yoko](https://github.com/user-attachments/assets/347f6492-5dfa-4916-941d-53d63d8e432c)
 
 ## Configuration
@@ -84,12 +75,6 @@ myhttpserver は **HCL (HashiCorp Configuration Language)** を使用して設�
 ```
 Global → Server → Route
 ```
-
-| Scope | 説明 |
-|------|------|
-| global | サーバープロセス全体の設定 |
-| server | バーチャルホスト設定 |
-| route | パス単位のルーティング |
 
 ### 最小設定例
 
@@ -109,17 +94,9 @@ route "/" {
 }
 ```
 
-詳細な設定リファレンスは Wiki を参照してください。
+詳細な設定リファレンスは Wiki を参照。
 
 https://github.com/sanbungi/myhttpserver/wiki
-
-## Development
-
-テストには **pytest** を使用しています。
-
-```bash
-uv run pytest tests --server-mode=config-http
-```
 
 ## Roadmap
 
