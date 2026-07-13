@@ -11,9 +11,16 @@ global {
 }
 
 server "dokuwiki" {
-  host = "0.0.0.0"
-  port = 80
+  host = "__DOMAIN__"
+  port = 8000
   root = "/opt/dokuwiki-dist"
+
+  tls {
+    enabled     = true
+    cert        = "/etc/letsencrypt/live/__DOMAIN__/fullchain.pem"
+    key         = "/etc/letsencrypt/live/__DOMAIN__/privkey.pem"
+    min_version = "TLS1.2"
+  }
 
   route "/" {
     type = "proxy"

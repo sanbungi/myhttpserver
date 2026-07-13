@@ -31,17 +31,17 @@ RUN uv python install 3.12 \
        | tar -xz --strip-components=1 -C /opt/dokuwiki-dist \
     && rm -rf /var/www/html
 
-COPY deploy/caprover/dokuwiki/apache-dokuwiki.conf /etc/apache2/conf-available/dokuwiki.conf
-COPY deploy/caprover/dokuwiki/myhttpserver.hcl /etc/myhttpserver/dokuwiki.hcl
-COPY deploy/caprover/dokuwiki/supervisord.conf /etc/supervisor/conf.d/dokuwiki.conf
-COPY deploy/caprover/dokuwiki/entrypoint.sh /usr/local/bin/dokuwiki-entrypoint
+COPY deploy/vm/apache-dokuwiki.conf /etc/apache2/conf-available/dokuwiki.conf
+COPY deploy/vm/myhttpserver.hcl /etc/myhttpserver/dokuwiki.hcl.template
+COPY deploy/vm/supervisord.conf /etc/supervisor/conf.d/dokuwiki.conf
+COPY deploy/vm/entrypoint.sh /usr/local/bin/dokuwiki-entrypoint
 
 RUN a2enconf dokuwiki \
     && chmod 0755 /usr/local/bin/dokuwiki-entrypoint \
     && mkdir -p "$DOKUWIKI_STORAGE" \
     && chown -R www-data:www-data "$DOKUWIKI_STORAGE"
 
-EXPOSE 80
+EXPOSE 8000
 VOLUME ["/var/lib/dokuwiki"]
 
 ENTRYPOINT ["dokuwiki-entrypoint"]

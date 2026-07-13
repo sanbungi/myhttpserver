@@ -2,8 +2,17 @@
 set -eu
 
 storage="${DOKUWIKI_STORAGE:-/var/lib/dokuwiki}"
+domain="${DOMAIN:-myhttp.nanora.work}"
 dist=/opt/dokuwiki-dist
 webroot=/var/www/html
+
+case "$domain" in
+    ''|*[!A-Za-z0-9.-]*) echo "Invalid DOMAIN: $domain" >&2; exit 1 ;;
+esac
+
+sed "s/__DOMAIN__/$domain/g" \
+    /etc/myhttpserver/dokuwiki.hcl.template \
+    > /etc/myhttpserver/dokuwiki.hcl
 
 mkdir -p "$storage" "$webroot"
 

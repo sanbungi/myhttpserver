@@ -1,0 +1,19 @@
+[Unit]
+Description=myhttpserver with DokuWiki
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/docker rm -f myhttpserver-dokuwiki
+ExecStart=/usr/local/libexec/myhttpserver-dokuwiki-run
+ExecStop=/usr/bin/docker stop --time 30 myhttpserver-dokuwiki
+ExecStopPost=-/usr/bin/docker rm -f myhttpserver-dokuwiki
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=0
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target
