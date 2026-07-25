@@ -15,6 +15,8 @@ RFC2616 RFC7231 RFC7232を理解した上で実装。
 
 コアあたり約2kリクエスト/秒の処理能力
 
+実稼働サイトは閉鎖中です、外部Ipv4アドレスとLets'Encryptの要件からVPSに専用のVMが必要なためです。
+
 ## Demo
 
 https://github.com/user-attachments/assets/1bb80d72-59de-4145-9ac2-824f96ec124c
