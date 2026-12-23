@@ -98,5 +98,5 @@ def test_config_headers_add_remove(http_socket, server_runtime):
 
     assert b"X-Frame-Options: DENY" in header_block
     assert b"Cache-Control: public, max-age=3600" in header_block
-    assert b"\r\nServer:" not in header_block
+    assert b"\r\nX-Powered-By:" not in header_block
     assert b"\r\nserver:" not in header_block

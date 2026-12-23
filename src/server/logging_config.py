@@ -1,5 +1,7 @@
+import fcntl
 import logging
 import os
+import re
 from dataclasses import asdict, is_dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -48,13 +50,22 @@ def pretty_block(value: object, prefix: str = "  ") -> str:
     return "\n" + indent(pretty_log(value), prefix)
 
 
+# 引用符から抜け出す文字と、行や端末表示を偽装できる C0 / C1 制御文字
+_UNSAFE_LOG_RE = re.compile(r'[\x00-\x1f\x7f-\x9f"\\]')
+
+
 def _sanitize_access_field(value: object, default: str = "-") -> str:
     if value is None:
         return default
     s = str(value).strip()
     if not s:
         return default
-    return s.replace("\r", " ").replace("\n", " ").replace('"', '\\"')
+    return _UNSAFE_LOG_RE.sub(_escape_log_char, s)
+
+
+def _escape_log_char(match: re.Match) -> str:
+    char = match.group()
+    return f"\\{char}" if char in '"\\' else f"\\x{ord(char):02x}"
 
 
 def _to_int(value: object, default: int, min_value: int = 0) -> int:
@@ -65,6 +76,43 @@ def _to_int(value: object, default: int, min_value: int = 0) -> int:
     if parsed < min_value:
         return default
     return parsed
+
+
+class _SharedRotatingFileHandler(RotatingFileHandler):
+    """複数の worker が同じファイルに書いても、1 回の超過で 1 世代だけ送る。
+
+    標準のハンドラは各プロセスが別々に世代を送り、互いの記録を押し出してしまう。
+    """
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        if self.stream is None:
+            self.stream = self._open()
+        if self.maxBytes <= 0:
+            return False
+        # 他のプロセスも追記するので、実際の大きさを見る
+        size = os.fstat(self.stream.fileno()).st_size
+        line = len(self.format(record).encode("utf-8", "replace")) + 1
+        return size > 0 and size + line > self.maxBytes
+
+    def doRollover(self) -> None:
+        # ロックは今のファイル自体に取る。複製した fd は、世代を送る間もロックを保つ
+        lock = os.dup(self.stream.fileno())
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._is_current(lock):
+                super().doRollover()
+            else:
+                # 別のプロセスが先に送った。新しいファイルへ移るだけでよい
+                self.stream.close()
+                self.stream = self._open()
+        finally:
+            os.close(lock)
+
+    def _is_current(self, fd: int) -> bool:
+        try:
+            return os.path.samestat(os.fstat(fd), os.stat(self.baseFilename))
+        except FileNotFoundError:
+            return False
 
 
 def _ensure_access_logger(
@@ -94,7 +142,7 @@ def _ensure_access_logger(
     access_logfile_path = str(Path(log_dir) / access_log_file)
 
     # HACK 固定値
-    ah = RotatingFileHandler(
+    ah = _SharedRotatingFileHandler(
         access_logfile_path,
         maxBytes=_to_int(max_bytes, _DEFAULT_MAX_BYTES, min_value=1),
         backupCount=_to_int(backup_count, _DEFAULT_BACKUP_COUNT, min_value=0),
@@ -212,7 +260,7 @@ def setup_logging(
     logfile_path = str(Path(log_dir) / log_file)
 
     # HACK 固定値
-    fh = RotatingFileHandler(
+    fh = _SharedRotatingFileHandler(
         logfile_path,
         maxBytes=_to_int(max_bytes, _DEFAULT_MAX_BYTES, min_value=1),
         backupCount=_to_int(backup_count, _DEFAULT_BACKUP_COUNT, min_value=0),

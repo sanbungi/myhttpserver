@@ -1,5 +1,6 @@
 import secrets
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional
 
@@ -48,7 +49,8 @@ def parse_range_header(range_header: str, resource_size: int) -> ParsedRangeRequ
 
 
 def _parse_single_range(spec: str, resource_size: int) -> Optional[ByteRange]:
-    if "-" not in spec:
+    # 桁数の多い整数や ASCII 以外の数字は int() が例外を出すため先に弾く
+    if "-" not in spec or len(spec) > 64 or not spec.isascii():
         return None
 
     first_raw, last_raw = spec.split("-", 1)
@@ -155,6 +157,10 @@ def should_apply_range_for_if_range(
 
 def _parse_http_date(value: str):
     try:
-        return parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+        parsed = parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        # 極端な年やタイムゾーンは、比較のときに OverflowError になる
+        return parsed.timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None

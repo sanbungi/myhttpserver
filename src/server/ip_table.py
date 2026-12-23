@@ -1,3 +1,4 @@
+import hashlib
 import ipaddress
 import logging
 import threading
@@ -7,6 +8,21 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# 共有テーブルの行数。衝突しても上限が少し厳しくなるだけ
+SHARED_ROWS = 65536
+_CELL_MAX = 0xFFFF
+
+
+def _normalize_ip(ip: str) -> str:
+    """IPv4-mapped IPv6 を IPv4 表記にする。デュアルスタックでも ban が効くように。"""
+    if ":" not in ip:
+        return ip
+    try:
+        mapped = ipaddress.IPv6Address(ip.partition("%")[0]).ipv4_mapped
+    except ValueError:
+        return ip
+    return str(mapped) if mapped is not None else ip
 
 
 class InMemoryIPTable:
@@ -41,6 +57,7 @@ class InMemoryIPTable:
         if not self._banned_exact_ips and not self._banned_networks:
             return False
 
+        ip = _normalize_ip(ip)
         if ip in self._banned_exact_ips:
             self._log_ban_hit(ip)
             return True
@@ -110,6 +127,79 @@ class InMemoryIPTable:
         return False
 
 
+class SharedIPTable(InMemoryIPTable):
+    """worker 間で共有する接続数テーブル。
+
+    cells は SHARED_ROWS x columns の uint16。各 worker は自分の列だけを書き、
+    読むときは行を合計するのでロックが要らない。死んだ worker の列は
+    supervisor が clear_column() で 0 に戻す。
+    """
+
+    def __init__(
+        self,
+        cells: memoryview,
+        columns: int,
+        column: int,
+        key: bytes,
+        max_connections_per_ip: int = 20,
+        ban_list_file: str | None = None,
+        debug_enabled: bool = False,
+    ) -> None:
+        super().__init__(
+            max_connections_per_ip=max_connections_per_ip,
+            ban_list_file=ban_list_file,
+            debug_enabled=debug_enabled,
+        )
+        self._cells = cells
+        self._columns = columns
+        self._column = column
+        self._key = key
+
+    def _row_start(self, ip: str) -> int:
+        digest = hashlib.blake2b(
+            _normalize_ip(ip).encode(), key=self._key, digest_size=2
+        ).digest()
+        return int.from_bytes(digest, "little") * self._columns
+
+    def try_acquire_connection(self, ip: str) -> bool:
+        cells = self._cells
+        start = self._row_start(ip)
+        index = start + self._column
+        own = cells[index]
+        if own < _CELL_MAX:
+            # 先に加算してから合計する。同時に来ても上限を超えて受け付けない
+            cells[index] = own + 1
+            total = sum(cells[start : start + self._columns])
+            if total <= self.max_connections_per_ip:
+                self._log("acquire", ip, total)
+                return True
+            cells[index] = own
+        self._log("deny", ip, self.max_connections_per_ip)
+        return False
+
+    def release_connection(self, ip: str) -> None:
+        start = self._row_start(ip)
+        index = start + self._column
+        own = self._cells[index]
+        if own:
+            self._cells[index] = own - 1
+        if self._debug_enabled:
+            self._log("release", ip, self.get_active_connections(ip))
+
+    def get_active_connections(self, ip: str) -> int:
+        start = self._row_start(ip)
+        return sum(self._cells[start : start + self._columns])
+
+
+def shared_cells(raw_array) -> memoryview:
+    """multiprocessing の RawArray("H") を添字・スライスできる形にする。"""
+    return memoryview(raw_array).cast("B").cast("H")
+
+
+def clear_column(cells: memoryview, columns: int, column: int) -> None:
+    cells[column::columns] = memoryview(bytes(2 * SHARED_ROWS)).cast("H")
+
+
 def _load_ban_list_file(
     ban_list_file: str | None,
 ) -> tuple[set[str], tuple[Any, ...]]:
@@ -144,9 +234,15 @@ def _load_ban_list_file(
 
         try:
             if "/" in line:
-                banned_networks.append(ipaddress.ip_network(line, strict=False))
+                network = ipaddress.ip_network(line, strict=False)
+                mapped = getattr(network.network_address, "ipv4_mapped", None)
+                if mapped is not None and network.prefixlen >= 96:
+                    network = ipaddress.ip_network((mapped, network.prefixlen - 96))
+                banned_networks.append(network)
             else:
-                banned_exact_ips.add(str(ipaddress.ip_address(line)))
+                banned_exact_ips.add(
+                    _normalize_ip(str(ipaddress.ip_address(line)))
+                )
         except ValueError:
             logger.warning(
                 "Invalid ban list entry ignored: %s:%d %s",

@@ -315,6 +315,6 @@ class TestResponseBodyEncoding:
             content_length = int(resp.headers.get("Content-Length", "0"))
             if content_length > 0:
                 assert len(resp.content) == content_length
-            fixture_path = Path(__file__).resolve().parents[2] / "html" / "image.jpg"
+            fixture_path = Path(__file__).resolve().parents[2] / "test-assets" / "html" / "image.jpg"
             original = fixture_path.read_bytes()
             assert resp.content == original

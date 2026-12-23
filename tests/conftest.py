@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -9,13 +10,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import hcl
 import pytest
 import requests
 
 # プロジェクトルートをPythonパスに追加
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
+
+from src.server.config_loader import parse_config  # noqa: E402
 
 HOST = "localhost"
 DEFAULT_PORT = 8001
@@ -78,13 +80,28 @@ def _resolve_path_from_project(path_str: str) -> Path:
     return project_root / path
 
 
+def _build_test_webroot(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """test-assets/html の複製に、サブディレクトリ配信のテスト用サイトを加える。"""
+    webroot = tmp_path_factory.mktemp("site") / "html"
+    shutil.copytree(project_root / "test-assets" / "html", webroot)
+    site = webroot / "site1"
+    site.mkdir()
+    (site / "index.html").write_text(
+        "<!doctype html><html><body>site1</body></html>", encoding="utf-8"
+    )
+    (site / "style.css").write_text("body { margin: 0; }\n", encoding="utf-8")
+    (site / "script.js").write_text("console.log('site1');\n", encoding="utf-8")
+    return webroot
+
+
 def _build_temp_http_config(
     template_path: Path,
     out_path: Path,
     port_offset: int,
+    webroot: Path,
+    admin_socket: Path,
 ) -> dict[str, int]:
-    with template_path.open("r", encoding="utf-8") as fp:
-        raw_obj = hcl.load(fp)
+    raw_obj = parse_config(template_path.read_text(encoding="utf-8"))
 
     server_block = raw_obj.get("server")
     if not isinstance(server_block, dict) or not server_block:
@@ -100,11 +117,17 @@ def _build_temp_http_config(
         server_data["port"] = new_port
         rewritten_ports[server_name] = new_port
 
+        if server_data.get("root"):
+            server_data["root"] = str(webroot)
+
         tls_data = server_data.get("tls")
         if not isinstance(tls_data, dict):
             tls_data = {}
             server_data["tls"] = tls_data
         tls_data["enabled"] = False
+
+    # 並列に走る他のテストサーバーと制御ソケットを共有しない
+    raw_obj.setdefault("global", {})["admin"] = {"socket": str(admin_socket)}
 
     out_path.write_text(json.dumps(raw_obj, indent=2), encoding="utf-8")
     return rewritten_ports
@@ -114,6 +137,7 @@ def _build_runtime_config(
     pytestconfig: pytest.Config, tmp_path_factory: pytest.TempPathFactory
 ) -> ServerRuntimeConfig:
     mode = pytestconfig.getoption("--server-mode")
+    webroot = _build_test_webroot(tmp_path_factory)
 
     if mode == "cli":
         port = int(pytestconfig.getoption("--server-port"))
@@ -125,6 +149,8 @@ def _build_runtime_config(
                 str(project_root / "src" / "main.py"),
                 "--http-port",
                 str(port),
+                "--webroot",
+                str(webroot),
             ],
             mode=mode,
         )
@@ -144,6 +170,8 @@ def _build_runtime_config(
         template_path=template_path,
         out_path=generated_config_path,
         port_offset=port_offset,
+        webroot=webroot,
+        admin_socket=temp_dir / "admin.sock",
     )
 
     if target_server not in rewritten_ports:

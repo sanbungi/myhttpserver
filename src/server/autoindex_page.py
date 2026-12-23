@@ -72,7 +72,7 @@ def _snapshot_directory(directory_path: str) -> None:
     digest_source = [f"{_AUTOINDEX_ETAG_VERSION}:{normalized_path}:{mtime_ns:x}"]
     for name, is_dir in listing:
         digest_source.append(("d:" if is_dir else "f:") + name)
-    digest = hashlib.sha1("|".join(digest_source).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha1("|".join(digest_source).encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
 
     _AUTOINDEX_SNAPSHOT[normalized_path] = (
         tuple(listing),
@@ -111,6 +111,11 @@ def prime_autoindex_cache_for_server(server: ServerConfig) -> None:
         _AUTOINDEX_PRIMED_ROOTS.add(scan_root)
 
 
+def _quote(path: str, safe: str = "/") -> str:
+    # UTF-8 でないファイル名は surrogateescape で復号されている
+    return quote(path, safe=safe, errors="surrogateescape")
+
+
 def _build_parent_href(request_path: str) -> str:
     if request_path == "/":
         return ""
@@ -118,16 +123,12 @@ def _build_parent_href(request_path: str) -> str:
     slash_index = request_path.rfind("/")
     if slash_index <= 0:
         return "/"
-    parent = request_path[:slash_index]
-    return parent or "/"
+    return _quote(request_path[:slash_index])
 
 
 def _build_child_href(request_path: str, name: str, is_dir: bool) -> str:
-    encoded_name = quote(name, safe="")
-    if request_path == "/":
-        href = f"/{encoded_name}"
-    else:
-        href = f"{request_path.rstrip('/')}/{encoded_name}"
+    # request_path は復号済みなので、リンクにするときはエンコードし直す
+    href = f"{_quote(request_path.rstrip('/'))}/{_quote(name, safe='')}"
 
     if is_dir:
         href += "/"
@@ -199,6 +200,8 @@ def get_cached_autoindex_page(
     if cached_body is not None:
         return cached_body, last_modified, mtime, etag
 
-    body = _build_autoindex_html(normalized_request, listing).encode("utf-8")
+    body = _build_autoindex_html(normalized_request, listing).encode(
+        "utf-8", errors="replace"
+    )
     _AUTOINDEX_PAGE_BODY_CACHE[body_key] = body
     return body, last_modified, mtime, etag
