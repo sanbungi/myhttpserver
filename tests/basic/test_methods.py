@@ -31,11 +31,11 @@ def test_head_method(http_socket):
     assert len(body) == 0
 
 
-def test_head_same_headers_as_get(http_socket):
+def test_head_same_headers_as_get(server_port, http_socket):
     """Section 9.4: HEADのヘッダーはGETと同一であるべき"""
     # GET
     s1 = socket.socket()
-    s1.connect(("localhost", 8001))
+    s1.connect(("localhost", server_port))
     s1.settimeout(5)  # タイムアウト設定
     s1.send(b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
     get_resp = s1.recv(4096)
@@ -43,7 +43,7 @@ def test_head_same_headers_as_get(http_socket):
 
     # HEAD
     s2 = socket.socket()
-    s2.connect(("localhost", 8001))
+    s2.connect(("localhost", server_port))
     s2.settimeout(5)  # タイムアウト設定
     s2.send(b"HEAD /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
     head_resp = s2.recv(4096)

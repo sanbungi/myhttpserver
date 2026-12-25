@@ -1,1 +1,0 @@
-"""myhttpserver application package."""

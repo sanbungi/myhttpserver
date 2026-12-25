@@ -149,12 +149,8 @@ def install_wrk2(force: bool = False) -> Path:
 # ---------------------------------------------------------------------------
 def start_server(port: int) -> subprocess.Popen:
     """テスト用にサーバーを起動する。"""
-    venv_python = PROJECT_ROOT / ".venv" / "bin" / "python"
-    python = str(venv_python) if venv_python.exists() else sys.executable
-
     cmd = [
-        python,
-        str(PROJECT_ROOT / "src" / "main.py"),
+        str(PROJECT_ROOT / "target" / "release" / "myhttpserver"),
         "--http-port",
         str(port),
     ]
@@ -411,13 +407,12 @@ def build_report(
     """結果をレポートにまとめる。"""
     now = datetime.now(timezone.utc)
 
-    # Python / OS 情報
+    # OS 情報
     system_info = {
         "os": platform.system(),
         "os_release": platform.release(),
         "arch": platform.machine(),
         "cpu_count": os.cpu_count(),
-        "python_version": platform.python_version(),
     }
 
     config = {
