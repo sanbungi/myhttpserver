@@ -3,19 +3,22 @@
 ## Purpose
 - Repository for implementing and validating the custom HTTP server `myhttpserver`.
 - Goal: incrementally add and test HTTP/1.1, HTTP/2 and HTTP/3 features, incl. static serving, proxying, FastCGI, response caching, redirects, Range, and compression.
-- Read `docs/architecture.md` before changing `src/server/`: it holds the design contracts and the past fixes that must not regress.
+- The server is written in Rust (tokio); the black-box tests are written in Python (`pytest`).
+- Read `docs/architecture.md` before changing `src/`: it holds the design contracts and the past fixes that must not regress.
 
 ## Dev Setup
-- Use `uv` for package management and execution.
+- Linux only (use WSL on Windows). Rust comes from `rustup`; `uv` manages the Python test environment.
 - Common commands:
-  - Sync env: `uv sync`
-  - Start server: `uv run src/main.py --host 0.0.0.0 --config test-assets/config/example.hcl`
-  - Run tests: `uv run pytest tests/ --server-mode=config-http`
+  - Build: `cargo build --release`
+  - Lint and format: `cargo clippy --all-targets`, `cargo fmt`
+  - Start server: `./target/release/myhttpserver --host 0.0.0.0 --config test-assets/config/example.hcl`
+  - Unit tests: `cargo test`
+  - Black-box tests: `uv sync`, then `uv run pytest tests/ --server-mode=config-http`
+- The black-box tests run `target/release/myhttpserver`. Set `MYHTTPSERVER_BIN` to test another build.
 
 ## Project Layout
-- `src/main.py`: Entry point; delegates to `src/server/cli.py`.
-- `src/server/`: Core server implementation.
-- `tests/`: Basic/advanced tests based on `pytest`.
+- `src/`: Server implementation, one file per module. Unit tests live at the end of each file.
+- `tests/`: Basic/advanced black-box tests based on `pytest`.
 - `test-assets/config/example.hcl`: Server definitions (`main-server`, `redirect-server`, etc.).
 - `scripts/`: Dev helper scripts (debug/bench).
 - `docs/configuration.md`: Configuration reference. Update it with every config change.
@@ -36,25 +39,20 @@
   - Script stops if source repo has uncommitted changes.
 
 ## Core Files
-- Processes
-  - `cli.py`: Commands (`serve`, `check`, `status`, `stats`, `cache`, `reload`, `stop`, `init`, `cert`). No command means `serve`.
-  - `supervisor.py`: Master process; starts, restarts, reloads and drains workers.
-  - `admin.py`: Admin Unix socket (newline-delimited JSON), stats collection, Prometheus output.
-  - `core.py`: Per-worker listeners (TCP and UDP with `SO_REUSEPORT`), TLS context, graceful shutdown.
-  - `context.py`: `WorkerContext`, the per-worker shared state (caches, HTTP client, FastCGI pools, stats).
-- Protocols (each builds an `HTTPRequest` and sends an `HTTPResponse`)
-  - `worker.py`: Connection admission and HTTP/1.x framing.
-  - `http2.py`, `http3.py`, `multiplex.py`: HTTP/2 (h2), HTTP/3 (aioquic) and what they share.
-  - `protocol.py`: `HTTPRequest` / `HTTPResponse` models and the strict HTTP/1.x parser.
-- Request handling
-  - `pipeline.py`: `process_request`, shared by every protocol: validation, routing, compression, common headers, access log.
-  - `paths.py`: The only place that decodes and normalizes a request target.
-  - `router.py`: Route selection, access control and dispatch to a handler.
-  - `static_handler.py`, `proxy_handler.py`, `fastcgi_handler.py`: One handler per route type. `fastcgi.py` is the FastCGI client.
-  - `upstream_gate.py`: Limits concurrent upstream use per connection and per IP.
-  - `response_cache.py`: Shared response cache (RFC 9111) in front of proxy and fastcgi. `FileCache.py`: static file cache.
-- Configuration
-  - `config_loader.py`: Parses and validates HCL2 / JSON. `config_model.py`: Dataclasses. A new key needs both.
+- `docs/architecture.md` lists every module. The ones to know first:
+  - `server.rs`: Listeners, configuration generations, reload and graceful shutdown.
+  - `cores.rs`: The threads that serve connections. A connection stays on one thread; do not contend on tokio locks per request.
+  - `site.rs`: `Site`, the shared state of one server in one generation (routes, caches, stats).
+  - `http1.rs`, `http2.rs`, `http3.rs`: One connection each. They build a `Request` and send a `Response`.
+    `multiplex.rs` holds what HTTP/2 and HTTP/3 share. `request.rs` is the strict HTTP/1.x parser.
+  - `pipeline.rs`: `process`, shared by every protocol: validation, routing, compression, common headers, access log.
+  - `target.rs`: The only place that decodes and normalizes a request target.
+  - `router.rs`: Route selection, access control and dispatch to `static_files`, `proxy` or `fastcgi_handler`.
+  - `response_cache.rs`: Shared response cache (RFC 9111) in front of proxy and fastcgi.
+  - `balancer.rs`: Upstream pools: balancing, health checks, sticky sessions.
+  - `rules.rs`, `vars.rs`: Rewrite rules, `try_files` and `$variables`, shared by HCL and nginx configs.
+  - `nginx.rs`, `nginx_import.rs`: Read nginx configs. A directive that is not supported must be an error, never skipped.
+  - `config_loader.rs`: Parses and validates HCL2 / JSON into `config.rs`. A new key needs both.
 - `tests/harness.py`: Starts a server from an HCL string for tests that need their own config. `tests/fcgi_responder.py`: Fake FastCGI application.
 - `tests/conftest.py`
   - Test server bootstrap + fixtures: `server`, `server_port`, `http_socket`.
@@ -75,30 +73,33 @@
 ## HCL Config Overview
 - Project config is written in HCL (HashiCorp Configuration Language).
 - Human-readable structured format centered on `global { ... }` and `server "name" { ... }`.
-- `global`: shared settings (worker count, timeouts, logging, etc.).
+- `global`: shared settings (thread count, timeouts, logging, etc.).
+- `upstream "name"`: a pool of servers. `proxy_host` / `redirect_host` / `access_list`: shorthand that expands to `server`.
+- `include`: other HCL files, or nginx configs (`*.conf`, `sites-enabled/*`).
 - `server`: listener port, TLS, and `route` blocks (`static` / `proxy` / `fastcgi` / `redirect` / `raw` / `status`).
 - `docs/configuration.md` is the reference; `test-assets/config/example.hcl` is the config used by the tests.
-- Validate a file with `uv run src/main.py check --config FILE`.
+- Validate a file with `myhttpserver check --config FILE`.
 
 ## Implementation Rules (Security)
-- Never let one user's data reach another: the HTTP client, FastCGI pools and caches are shared by all users of a worker. When in doubt, do not store a response.
+- Never let one user's data reach another: the HTTP client, FastCGI pools and caches are shared by all users. When in doubt, do not store a response.
 - Do not repair malformed requests; reject them. Lenient parsing causes request smuggling.
-- Routing uses the decoded path, forwarding uses the raw path. Both come from `parse_target`; do not decode anywhere else.
+- Routing uses the decoded path, forwarding uses the raw path. Both come from `target::parse`; do not decode anywhere else.
 - Bound what one client can hold (memory, slots, descriptors). See 資源の上限 in `docs/architecture.md`.
-- Anchor validating regexes with `\Z` or `fullmatch`; `$` accepts a trailing newline.
+- Never allocate from a length the peer merely claims. Release resources in `Drop`: a cancelled task runs no further code.
 
 ## Implementation Rules (Perf/Maintainability)
 - No heavy work per request.
 - Specifically avoid:
-  - Per-request class creation, dynamic definitions, expensive initialization.
-  - Per-request config reload, logger reconfiguration, large-object regeneration.
-  - Recompiling identical regexes or rebuilding high-cost structures each time.
+  - Copying bodies or headers that a `Bytes` can share.
+  - Blocking file or DNS calls on the async threads; use `spawn_blocking` for anything that is not cached.
+  - Holding a lock across an `await`.
 - Policy:
-  - Prepare reusable objects at process start or module load.
-  - Minimize allocations and I/O on hot paths (`serve_connection`, `parse_request`, `resolve_route`).
-  - Use caches (e.g., `FileCache`, metadata caches).
+  - Prepare reusable objects when a `Site` is built.
+  - Minimize allocations and I/O on hot paths (`http1`, `request::parse`, `pipeline::process`).
 
 ## Minimum Verification After Changes
 - Run target tests first, then broader tests if needed:
+  - `cargo clippy --all-targets` (no warnings) and `cargo test`
+  - `cargo build --release`
   - `uv run pytest tests/basic -q --server-mode=config-http`
   - `uv run pytest tests/advanced -q --server-mode=config-http`

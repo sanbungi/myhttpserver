@@ -1,13 +1,14 @@
-FROM ghcr.io/astral-sh/uv:0.8.22 AS uv
+FROM rust:1-bookworm AS build
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
 
 FROM php:8.4-apache-bookworm
 
 ARG DOKUWIKI_DOWNLOAD_URL=https://download.dokuwiki.org/src/dokuwiki/dokuwiki-stable.tgz
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
-    UV_PROJECT_ENVIRONMENT=/opt/myhttpserver/.venv \
     DOKUWIKI_STORAGE=/var/lib/dokuwiki
 
 RUN apt-get update \
@@ -20,13 +21,9 @@ RUN apt-get update \
     && sed -ri 's/<VirtualHost \*:80>/<VirtualHost *:8080>/' /etc/apache2/sites-available/000-default.conf \
     && mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 
-COPY --from=uv /uv /uvx /bin/
+COPY --from=build /build/target/release/myhttpserver /usr/local/bin/myhttpserver
 WORKDIR /opt/myhttpserver
-COPY pyproject.toml uv.lock README.md ./
-COPY src ./src
-RUN uv python install 3.12 \
-    && uv sync --python 3.12 --locked --no-dev \
-    && mkdir -p /opt/dokuwiki-dist \
+RUN mkdir -p /opt/dokuwiki-dist \
     && curl --fail --location --retry 3 "$DOKUWIKI_DOWNLOAD_URL" \
        | tar -xz --strip-components=1 -C /opt/dokuwiki-dist \
     && rm -rf /var/www/html

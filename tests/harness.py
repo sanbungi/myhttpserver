@@ -9,19 +9,29 @@ import os
 import signal
 import socket
 import subprocess
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 別の場所に作ったものを試すときは MYHTTPSERVER_BIN で指定する
+BINARY = os.environ.get("MYHTTPSERVER_BIN") or str(
+    PROJECT_ROOT / "target" / "release" / "myhttpserver"
+)
 
 
-def free_port(kind: int = socket.SOCK_STREAM) -> int:
-    with socket.socket(socket.AF_INET, kind) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def free_port() -> int:
+    """TCP でも UDP (HTTP/3) でも空いているポート。"""
+    while True:
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            port = tcp.getsockname()[1]
+            try:
+                udp.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
 
 
 def make_self_signed_cert(directory: Path) -> tuple[Path, Path]:
@@ -92,26 +102,20 @@ def stop_process_group(proc: subprocess.Popen, timeout: float = 10.0) -> int:
 
 @contextmanager
 def run_server(
-    config_text: str, directory: Path, port: int, *extra_args: str
+    config_text: str, directory: Path, port: int, *extra_args: str, name: str = "server.hcl"
 ) -> Iterator[subprocess.Popen]:
-    """HCL 文字列でサーバーを起動し、port が開くまで待つ。
+    """HCL 文字列でサーバーを起動し、port が開くまで待つ。name が .conf なら nginx の設定。
 
     config_text の global ブロックには、directory 内を指す admin.socket を書くこと。
     失敗したときはサーバーログを例外に含める。
     """
-    config_path = directory / "server.hcl"
+    config_path = directory / name
     config_path.write_text(config_text, encoding="utf-8")
     log_path = directory / "server.out"
-    env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT), "NO_COLOR": "1"}
+    env = {**os.environ, "NO_COLOR": "1"}
     with log_path.open("wb") as log:
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(PROJECT_ROOT / "src" / "main.py"),
-                "--config",
-                str(config_path),
-                *extra_args,
-            ],
+            [BINARY, "--config", str(config_path), *extra_args],
             stdout=log,
             stderr=log,
             cwd=directory,

@@ -1,5 +1,5 @@
-import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -17,7 +17,7 @@ import requests
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
-from src.server.config_loader import parse_config  # noqa: E402
+from tests.harness import BINARY  # noqa: E402
 
 HOST = "localhost"
 DEFAULT_PORT = 8001
@@ -101,35 +101,24 @@ def _build_temp_http_config(
     webroot: Path,
     admin_socket: Path,
 ) -> dict[str, int]:
-    raw_obj = parse_config(template_path.read_text(encoding="utf-8"))
-
-    server_block = raw_obj.get("server")
-    if not isinstance(server_block, dict) or not server_block:
-        raise RuntimeError(f"No server block found in config: {template_path}")
-
+    text = template_path.read_text(encoding="utf-8")
     rewritten_ports: dict[str, int] = {}
-    for server_name, server_data in server_block.items():
-        if not isinstance(server_data, dict):
-            continue
 
-        old_port = int(server_data.get("port", 80))
-        new_port = old_port + port_offset
-        server_data["port"] = new_port
-        rewritten_ports[server_name] = new_port
+    def rewrite_server(match: re.Match) -> str:
+        name, body = match.groups()
+        port = int(re.search(r"^  port\s*=\s*(\d+)", body, re.M).group(1))
+        rewritten_ports[name] = port + port_offset
+        body = re.sub(r"^(  port\s*=\s*)\d+", rf"\g<1>{port + port_offset}", body, flags=re.M)
+        body = re.sub(r"^(  root\s*=\s*).*", rf'\g<1>"{webroot}"', body, flags=re.M)
+        body = re.sub(r"(tls \{\s*enabled\s*=\s*)true", r"\g<1>false", body)
+        return f'server "{name}" {{{body}\n}}'
 
-        if server_data.get("root"):
-            server_data["root"] = str(webroot)
-
-        tls_data = server_data.get("tls")
-        if not isinstance(tls_data, dict):
-            tls_data = {}
-            server_data["tls"] = tls_data
-        tls_data["enabled"] = False
-
+    text = re.sub(r'^server "([^"]+)" \{(.*?)\n\}', rewrite_server, text, flags=re.M | re.S)
     # 並列に走る他のテストサーバーと制御ソケットを共有しない
-    raw_obj.setdefault("global", {})["admin"] = {"socket": str(admin_socket)}
-
-    out_path.write_text(json.dumps(raw_obj, indent=2), encoding="utf-8")
+    text = text.replace(
+        "global {", f'global {{\n  admin {{ socket = "{admin_socket}" }}', 1
+    )
+    out_path.write_text(text, encoding="utf-8")
     return rewritten_ports
 
 
@@ -145,8 +134,7 @@ def _build_runtime_config(
             host=HOST,
             port=port,
             command=[
-                sys.executable,
-                str(project_root / "src" / "main.py"),
+                BINARY,
                 "--http-port",
                 str(port),
                 "--webroot",
@@ -183,12 +171,7 @@ def _build_runtime_config(
     return ServerRuntimeConfig(
         host=HOST,
         port=rewritten_ports[target_server],
-        command=[
-            sys.executable,
-            str(project_root / "src" / "main.py"),
-            "--config",
-            str(generated_config_path),
-        ],
+        command=[BINARY, "--config", str(generated_config_path)],
         mode=mode,
         config_path=generated_config_path,
     )
@@ -220,9 +203,6 @@ def server_runtime(pytestconfig, tmp_path_factory) -> ServerRuntimeConfig:
 @pytest.fixture(scope="session")
 def server_process(server_runtime):
     """HTTPサーバーを起動してプロセスを管理"""
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(project_root)
-
     server_log = tempfile.NamedTemporaryFile(
         mode="w+", prefix="server_", suffix=".log", delete=False
     )
@@ -232,7 +212,6 @@ def server_process(server_runtime):
         stdout=server_log,
         stderr=server_log,
         cwd=str(project_root),
-        env=env,
         start_new_session=True,
     )
 

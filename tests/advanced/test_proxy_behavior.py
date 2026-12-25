@@ -1,7 +1,7 @@
-"""リバースプロキシと SSRF 対策を壊しに行く。"""
+"""リバースプロキシを壊しに行く。SSRF 対策の検査は src/ssrf.rs の単体テストにある。"""
 
+import contextlib
 import gzip
-import ipaddress
 import socket
 import threading
 import time
@@ -9,7 +9,6 @@ import time
 import pytest
 import zstandard
 
-from src.server import ssrf
 from tests.advanced.test_request_parsing import (
     Origin,
     Reader,
@@ -362,6 +361,58 @@ def test_timeout_is_504(port, origin):
         release.set()
 
 
+def test_informational_responses_do_not_extend_the_timeout(port, origin):
+    def handler(conn, _):
+        with contextlib.suppress(OSError):
+            for _ in range(100):
+                conn.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n")
+                time.sleep(0.05)
+
+    origin.handlers["/hints"] = handler
+    started = time.monotonic()
+    assert fetch(port, "/slow/hints").status == 504
+    assert time.monotonic() - started < 2
+
+
+def test_disconnect_while_waiting_cancels_the_upstream_request(port, origin):
+    """応答を待たずに切る接続が、同じ IP の他の利用者の枠を使い切らない。"""
+    closed = threading.Event()
+
+    def handler(conn, _):
+        conn.settimeout(8)
+        with contextlib.suppress(OSError):
+            conn.recv(1)
+            closed.set()
+
+    origin.handlers["/wait"] = handler
+    sock = connect(port)
+    sock.sendall(b"GET /p/wait HTTP/1.1\r\nHost: a\r\n\r\n")
+    deadline = time.monotonic() + 3
+    while not origin.requests:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    sock.close()
+    assert closed.wait(4)
+
+
+def test_pipelined_request_survives_a_slow_response(port, origin):
+    def handler(conn, _):
+        time.sleep(0.3)
+        conn.sendall(reply(b"slow"))
+
+    origin.handlers["/first"] = handler
+    sock = connect(port)
+    sock.sendall(b"GET /p/first HTTP/1.1\r\nHost: a\r\n\r\n")
+    time.sleep(0.1)
+    sock.sendall(b"GET /p/second HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    received = b""
+    while data := sock.recv(65536):
+        received += data
+    sock.close()
+    assert received.count(b"HTTP/1.1 200") == 2
+    assert [r.target for r in origin.requests] == ["/first", "/second"]
+
+
 @pytest.mark.parametrize("idle", [False, True], ids=["sending", "idle"])
 def test_client_disconnect_closes_upstream(port, origin, idle):
     closed = threading.Event()
@@ -394,101 +445,3 @@ def test_client_disconnect_closes_upstream(port, origin, idle):
     assert reader.until(b"data: 1") is not None
     sock.close()
     assert closed.wait(3), "upstream connection is still open 3s after the client left"
-
-
-# --- SSRF --------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "address",
-    [
-        "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.2", "169.254.169.254",
-        "172.31.255.255", "192.168.1.1", "198.19.0.1", "::1", "fd00::1", "fe80::1",
-        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:192.168.0.1",
-        "::ffff:169.254.169.254", "::ffff:100.64.0.1", "::ffff:0.0.0.0", "::",
-    ],
-)
-def test_private_addresses_are_recognised(address):
-    assert ssrf._is_private_ip(ipaddress.ip_address(address))
-
-
-@pytest.mark.parametrize("address", ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:4860:4860::8888"])
-def test_public_addresses_are_allowed(address):
-    assert not ssrf._is_private_ip(ipaddress.ip_address(address))
-
-
-def _resolver(monkeypatch, table: dict):
-    def fake(host, *_args, **_kwargs):
-        if not table.get(host):
-            raise socket.gaierror("no such host")
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in table[host]]
-
-    monkeypatch.setattr(ssrf.socket, "getaddrinfo", fake)
-
-
-def test_guard_allows_configured_upstream_and_allowlist(monkeypatch):
-    import asyncio
-
-    _resolver(monkeypatch, {"app.internal": ["10.0.0.5"], "lan.internal": ["192.168.3.3"]})
-    guard = ssrf.UpstreamGuard()
-    asyncio.run(guard.check("http://app.internal:8080", []))
-    asyncio.run(guard.check("http://127.0.0.1:1", []))
-    asyncio.run(guard.check("http://lan.internal", ["192.168.0.0/16"]))
-
-
-def test_guard_blocks_rebinding_to_another_private_address(monkeypatch):
-    import asyncio
-
-    table = {"ext.example": ["93.184.216.34"]}
-    _resolver(monkeypatch, table)
-    guard = ssrf.UpstreamGuard()
-    guard.TTL = 0
-    asyncio.run(guard.check("http://ext.example", []))
-    table["ext.example"] = ["169.254.169.254"]
-    with pytest.raises(ValueError):
-        asyncio.run(guard.check("http://ext.example", []))
-
-
-def test_guard_follows_an_upstream_that_moves_within_the_lan(monkeypatch):
-    """コンテナの作り直しで IP が変わっても使え、loopback や metadata へは動けない。"""
-    import asyncio
-
-    table = {"app": ["172.18.0.4"]}
-    _resolver(monkeypatch, table)
-    guard = ssrf.UpstreamGuard()
-    guard.TTL = 0
-    asyncio.run(guard.check("http://app:8080", []))
-    table["app"] = ["172.18.0.5"]
-    asyncio.run(guard.check("http://app:8080", []))
-    for address in ("169.254.169.254", "127.0.0.1"):
-        table["app"] = [address]
-        with pytest.raises(ValueError, match="ssrf_allow"):
-            asyncio.run(guard.check("http://app:8080", []))
-
-
-def test_guard_public_upstream_cannot_move_into_the_lan(monkeypatch):
-    import asyncio
-
-    table = {"ext.example": ["93.184.216.34"]}
-    _resolver(monkeypatch, table)
-    guard = ssrf.UpstreamGuard()
-    guard.TTL = 0
-    asyncio.run(guard.check("http://ext.example", []))
-    table["ext.example"] = ["10.0.0.5"]
-    with pytest.raises(ValueError):
-        asyncio.run(guard.check("http://ext.example", []))
-
-
-def test_guard_recovers_after_dns_failure(monkeypatch):
-    import asyncio
-
-    table: dict = {}
-    _resolver(monkeypatch, table)
-    guard = ssrf.UpstreamGuard()
-    guard.TTL = 0
-    for allow in ([], ["192.168.0.0/16"]):
-        table.clear()
-        with pytest.raises(ValueError):
-            asyncio.run(guard.check("http://app.internal", allow))
-        table["app.internal"] = ["10.0.0.5"]
-        asyncio.run(guard.check("http://app.internal", allow))

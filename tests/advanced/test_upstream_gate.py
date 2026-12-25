@@ -1,70 +1,78 @@
-"""UpstreamGate と展開処理の単体テスト。"""
+"""upstream の同時実行枠と、upstream の圧縮の展開。"""
 
-import asyncio
 import gzip
+import threading
+import time
 import zlib
 
 import pytest
 
-from src.server.protocol import HttpError
-from src.server.streaming import decompress
-from src.server.upstream_gate import UpstreamGate
+from tests.advanced.test_request_parsing import (
+    Origin,
+    Reader,
+    connect,
+    fetch,
+    reply,
+    started_server,
+)
+
+# 接続単位の上限と枠の返却は src/gate.rs、細切れの入力と展開爆弾は
+# src/upstream.rs の単体テストが見る。
+MAX_PER_IP = 64
 
 
-def idle(gate: UpstreamGate) -> bool:
-    return not gate._connections._entries and not gate._ips._entries
+@pytest.fixture(scope="module")
+def env(tmp_path_factory):
+    origin = Origin()
+    route = f"""
+  route "/" {{
+    type = "proxy"
+    backend {{
+      upstream = "http://127.0.0.1:{origin.port}"
+      timeout = "60s"
+    }}
+  }}
+"""
+    with started_server(tmp_path_factory.mktemp("gate"), route) as port:
+        yield port, origin
+    origin.close()
 
 
-def test_one_connection_cannot_take_every_slot():
-    async def main():
-        gate = UpstreamGate(32)
-        held = [await gate.acquire("1.1.1.1", "c1") for _ in range(8)]
-        blocked = asyncio.create_task(gate.acquire("1.1.1.1", "c1"))
-        await asyncio.sleep(0)
-        assert not blocked.done()
-        # 同じ IP の別の接続も、別の IP も待たされない
-        async with asyncio.timeout(1):
-            held.append(await gate.acquire("1.1.1.1", "c2"))
-            held.append(await gate.acquire("2.2.2.2", "c3"))
-            held.pop(0)()
-            held.append(await blocked)
-        for release in held:
-            release()
-            release()  # 2 回呼んでも二重に返さない
-        assert idle(gate)
+def test_one_ip_is_limited_and_waiting_times_out_with_503(env):
+    port, origin = env
+    release = threading.Event()
 
-    asyncio.run(main())
+    def hold(conn, _recorded):
+        release.wait(40)
+        conn.sendall(reply())
 
+    origin.handlers["/hold"] = hold
+    request = b"GET /hold HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    held = []
+    try:
+        for _ in range(MAX_PER_IP):
+            held.append(connect(port, timeout=30))
+            held[-1].sendall(request)
+        deadline = time.monotonic() + 10
+        while len(origin.requests) < MAX_PER_IP:
+            assert time.monotonic() < deadline, len(origin.requests)
+            time.sleep(0.02)
 
-def test_one_ip_is_limited_across_connections():
-    async def main():
-        gate = UpstreamGate(32)
-        held = [await gate.acquire("1.1.1.1", None) for _ in range(16)]
-        blocked = asyncio.create_task(gate.acquire("1.1.1.1", None))
-        await asyncio.sleep(0)
-        assert not blocked.done()
-        blocked.cancel()
-        await asyncio.gather(blocked, return_exceptions=True)
-        for release in held:
-            release()
-        assert idle(gate)
+        with connect(port, timeout=20) as sock:
+            sock.sendall(request)
+            response = Reader(sock).response()
+        assert response.status == 503
+        assert response.header("retry-after") == "1"
+        assert len(origin.requests) == MAX_PER_IP
 
-    asyncio.run(main())
-
-
-def test_timeout_is_503_and_returns_the_connection_slot():
-    async def main():
-        gate = UpstreamGate(1)
-        gate.WAIT_SECONDS = 0.05
-        release = await gate.acquire("1.1.1.1", None)
-        with pytest.raises(HttpError) as error:
-            await gate.acquire("1.1.1.1", "c1")
-        assert error.value.status == 503
-        release()
-        assert idle(gate)
-        (await gate.acquire("1.1.1.1", "c1"))()
-
-    asyncio.run(main())
+        release.set()
+        assert [Reader(s).response().status for s in held] == [200] * MAX_PER_IP
+        # 枠は返っている
+        assert fetch(port, "/after").status == 200
+    finally:
+        release.set()
+        for sock in held:
+            sock.close()
 
 
 def raw_deflate(data: bytes) -> bytes:
@@ -75,7 +83,15 @@ def raw_deflate(data: bytes) -> bytes:
 DATA = b"".join(b"%d," % n for n in range(200_000))
 
 
-@pytest.mark.parametrize("size", [1, 7, 4096, 10**9])
+def upstream_body(env, encoding: str, compressed: bytes):
+    port, origin = env
+    origin.handlers["/z"] = reply(
+        compressed,
+        headers=("Content-Type: text/plain", f"Content-Encoding: {encoding}"),
+    )
+    return fetch(port, "/z")
+
+
 @pytest.mark.parametrize(
     "encoding, compressed",
     [
@@ -87,33 +103,17 @@ DATA = b"".join(b"%d," % n for n in range(200_000))
     ],
     ids=["gzip", "members", "padding", "zlib", "raw"],
 )
-def test_decompress_any_chunking(encoding, compressed, size):
-    assert collect(compressed, encoding, size) == DATA
+def test_decompress_upstream_encodings(env, encoding, compressed):
+    response = upstream_body(env, encoding, compressed)
+    assert response.status == 200 and response.complete
+    assert response.header("content-encoding") is None
+    assert response.body == DATA
 
 
-@pytest.mark.parametrize("broken", [gzip.compress(DATA)[:-9], b"not gzip"])
-def test_decompress_rejects_broken_data(broken):
-    with pytest.raises(zlib.error):
-        collect(broken, "gzip", 4096)
-
-
-def test_decompress_bomb_is_produced_in_small_chunks():
-    bomb = gzip.compress(bytes(50 * 1024 * 1024))
-
-    async def main():
-        async for chunk in decompress(pieces(bomb, 10**9), "gzip"):
-            assert len(chunk) <= 256 * 1024
-
-    asyncio.run(main())
-
-
-async def pieces(data: bytes, size: int):
-    for start in range(0, len(data), size):
-        yield data[start : start + size]
-
-
-def collect(data: bytes, encoding: str, size: int) -> bytes:
-    async def main():
-        return b"".join([c async for c in decompress(pieces(data, size), encoding)])
-
-    return asyncio.run(main())
+@pytest.mark.parametrize(
+    "broken",
+    [gzip.compress(DATA[:10_000])[:-9], b"not gzip"],
+    ids=["truncated", "garbage"],
+)
+def test_decompress_rejects_broken_data(env, broken):
+    assert upstream_body(env, "gzip", broken).status == 502

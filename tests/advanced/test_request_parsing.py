@@ -20,7 +20,7 @@ from tests.harness import free_port, run_server
 
 @contextmanager
 def started_server(directory: Path, routes: str, server_extra: str = "", global_extra: str = ""):
-    """routes を持つサーバーを 1 worker で起動してポートを返す。"""
+    """routes を持つサーバーを 起動してポートを返す。"""
     port = free_port()
     webroot = directory / "www"
     webroot.mkdir(exist_ok=True)
@@ -344,6 +344,7 @@ AMBIGUOUS = {
     "name_non_ascii": req(H, b"X-\xe9: 1"),
     "name_empty": req(H, b": 1"),
     "no_colon": req(H, b"garbage"),
+    "too_many_connection_options": req(H, b"Connection: " + b"a," * 20000 + b"b"),
     "nul_in_name": req(H, b"X\x00: 1"),
     "nul_in_value": req(H, b"X-A: a\x00b"),
     "nul_in_target": req(H, line=b"GET /a\x00b HTTP/1.1"),

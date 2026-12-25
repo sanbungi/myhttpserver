@@ -1,23 +1,21 @@
 """独立レビューで見つかった欠陥の回帰テスト。"""
 
-import asyncio
-import logging
-import multiprocessing
 import os
 import signal
 import socket
+import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import h2.config
 import h2.connection
+import h2.errors
 import h2.events
 import pytest
 
-from src.server import multiplex, worker
-from src.server.config_loader import file_warnings, parse_config
-from src.server.config_model import AppConfig
-from src.server.logging_config import _SharedRotatingFileHandler
-from src.server.protocol import HttpError, HTTPResponse, parse_request
+from tests.advanced.test_http2_http3 import _RawH2
+from tests.advanced.test_request_parsing import Reader, connect
 from tests.advanced.test_security import (
     CACHE,
     MB,
@@ -31,10 +29,9 @@ from tests.advanced.test_security import (
     server,
     tls_connect,
     tls_fetch,
-    worker_pid,
 )
 from tests.fcgi_responder import responder_thread
-from tests.harness import make_self_signed_cert
+from tests.harness import BINARY, free_port, make_self_signed_cert, run_server
 
 STATIC = 'route "/" { type = "static" }'
 
@@ -53,7 +50,7 @@ def test_requests_cancelled_before_they_start_leave_nothing(tmp_path):
     """HEADERS と RST_STREAM が同時に届いても、ボディと接続を抱え続けない。"""
     with server(tmp_path, STATIC, cert=make_self_signed_cert(tmp_path)) as site:
         assert tls_fetch(site, "/missing").status == 404
-        pid = worker_pid(site)
+        pid = site["proc"].pid
         before = rss(pid)
         sock, conn = _h2_client(site)
         with sock:
@@ -82,97 +79,143 @@ def test_requests_cancelled_before_they_start_leave_nothing(tmp_path):
             assert time.monotonic() - started < 4
 
 
-class _Connection(multiplex.MultiplexedConnection):
-    """送信も処理もせず、受信側の数え方だけを見る。"""
-
-    version = "HTTP/2"
-
-    def __init__(self, ctx):
-        super().__init__(ctx, "192.0.2.1", 1)
-        self.closed = False
-        self.finished = 0
-
-    def _too_many_resets(self):
-        self.closed = True
-
-    def _on_stream_finished(self):
-        self.finished += 1
-
-    async def _serve(self, stream):
-        await asyncio.sleep(60)
-
-
-class _Ctx:
-    max_body_size = 10 * MB
+def _send_body(client: _RawH2, stream_id: int, data: bytes, events: list):
+    """フロー制御に従ってボディを送る。先に応答や RST が来たら打ち切る。"""
+    offset = 0
+    while offset < len(data):
+        if any(
+            isinstance(e, (h2.events.ResponseReceived, h2.events.StreamReset))
+            and e.stream_id == stream_id
+            for e in events
+        ):
+            return
+        window = client.conn.local_flow_control_window(stream_id)
+        if window == 0:
+            events.extend(client.conn.receive_data(client.sock.recv(65536)))
+        else:
+            size = min(window, client.conn.max_outbound_frame_size, len(data) - offset)
+            chunk = data[offset : offset + size]
+            offset += size
+            client.conn.send_data(stream_id, chunk, end_stream=offset == len(data))
+        client.flush()
 
 
-def _post(conn, stream_id, size=0):
-    fields = [(k.encode(), v.encode()) for k, v in pseudo("/", "POST")]
-    conn._on_headers(stream_id, fields, ended=not size)
-    if size:
-        conn._on_data(stream_id, bytes(size), ended=True)
+def _wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
 
 
-def test_bodies_waiting_to_be_handled_are_counted():
-    async def main():
-        conn = _Connection(_Ctx())
-        for number in range(3):
-            _post(conn, number, 9 * MB)
-        assert conn.streams[1].error == 0
-        assert conn.streams[2].error == 503
-        assert conn._buffered == 18 * MB
-        await asyncio.sleep(0)
-        await conn._cancel_streams()
-        await asyncio.sleep(0)
-        assert conn._buffered == 0 and not conn.streams and conn.finished == 3
+def _response_statuses(client: _RawH2, events: list, streams: list) -> dict:
+    def found():
+        return {
+            e.stream_id: int(dict(e.headers)[b":status"])
+            for e in events
+            if isinstance(e, h2.events.ResponseReceived)
+        }
 
-    asyncio.run(main())
+    while not all(s in found() for s in streams):
+        events.extend(client.events(lambda _: True))
+        assert events[-1] is not None
+    return {s: found()[s] for s in streams}
 
 
-def test_occasional_cancels_are_forgiven_but_bursts_are_not(monkeypatch):
-    now = 1000.0
-    monkeypatch.setattr(multiplex.time, "monotonic", lambda: now)
+def test_bodies_waiting_to_be_handled_are_counted(tmp_path):
+    """処理を待つボディは 1 接続で上限まで。終わるか取り消されれば数え直す。"""
+    origin = Origin()
+    release = threading.Event()
 
-    async def main():
-        nonlocal now
-        conn = _Connection(_Ctx())
-        for number in range(1000):
-            now += 0.05
-            _post(conn, number)
-            conn._on_reset(number)
-        assert not conn.closed
-        for number in range(1000, 1000 + multiplex.MAX_CLIENT_RESETS + 1):
-            _post(conn, number)
-            conn._on_reset(number)
-        assert conn.closed
-        await asyncio.sleep(0)
+    def hold(conn, _recorded):
+        release.wait(30)
+        conn.sendall(reply())
 
-    asyncio.run(main())
+    origin.handlers["/hold"] = hold
+    cert = make_self_signed_cert(tmp_path)
+    try:
+        limit = 'max_body_size = "10m"'
+        routes = proxy("/p", origin)
+        with server(tmp_path, routes, cert=cert, global_extra=limit) as site:
+            client = _RawH2(site)
+            events: list = []
+            body = bytes(9 * MB)
+
+            def post():
+                headers = pseudo("/p/hold", "POST")
+                stream = client.request(headers, end_stream=False)
+                _send_body(client, stream, body, events)
+                return stream
+
+            try:
+                client.sock.settimeout(10)
+                first, second = post(), post()
+                _wait_until(lambda: len(origin.requests) == 2)
+                third = post()
+                assert _response_statuses(client, events, [third]) == {third: 503}
+
+                client.conn.reset_stream(first)
+                client.conn.reset_stream(second)
+                client.flush()
+                fourth, fifth = post(), post()
+                _wait_until(lambda: len(origin.requests) == 4)
+                release.set()
+                statuses = _response_statuses(client, events, [fourth, fifth])
+                assert statuses == {fourth: 200, fifth: 200}
+            finally:
+                release.set()
+                client.close()
+    finally:
+        origin.close()
+
+
+def test_occasional_cancels_are_forgiven_but_bursts_are_not(tmp_path):
+    """上限は 200 回で、毎秒 50 回ずつ回復する (src/multiplex.rs)。"""
+    cert = make_self_signed_cert(tmp_path)
+    with server(tmp_path, STATIC, cert=cert) as site:
+        client = _RawH2(site)
+        log = tmp_path / "logs" / "error.log"
+
+        def cancel(count):
+            # accept 前の取り消しが溜まると h2 クレートが先に切るので、間を空けて送る
+            for _ in range(count // 10):
+                streams = [
+                    client.request(pseudo("/", "POST"), end_stream=False)
+                    for _ in range(10)
+                ]
+                time.sleep(0.05)
+                for stream in streams:
+                    client.conn.reset_stream(stream)
+                client.flush()
+
+        def alive():
+            return client.status(client.request(pseudo("/missing"))) == 404
+
+        try:
+            cancel(150)
+            assert alive()
+            time.sleep(3.2)
+            cancel(150)  # 合計は上限を超えるが、間に回復している
+            assert alive()
+
+            try:
+                cancel(400)
+            except OSError:
+                pass
+            last = client.events(
+                lambda e: isinstance(e, h2.events.ConnectionTerminated)
+            )[-1]
+            assert isinstance(last, h2.events.ConnectionTerminated), last
+            assert last.error_code == h2.errors.ErrorCodes.ENHANCE_YOUR_CALM
+            # 切ったのが h2 クレートの上限ではなく、こちらの数え方であること
+            _wait_until(lambda: "too many stream resets" in log.read_text())
+        finally:
+            client.close()
 
 
 # --- 遅い相手・止まった相手 ----------------------------------------------------
 
-
-def test_slow_receiver_is_not_cut_off_but_a_stalled_one_is(monkeypatch):
-    monkeypatch.setattr(worker, "WRITE_TIMEOUT_SECONDS", 0.05)
-
-    async def main():
-        delivered = 0
-        finished = asyncio.Event()
-
-        async def receive(chunks):
-            nonlocal delivered
-            for _ in range(chunks):
-                await asyncio.sleep(0.02)
-                delivered += 20_000
-
-        reading = asyncio.create_task(receive(20))
-        reading.add_done_callback(lambda _: finished.set())
-        await worker.wait_while_receiving(finished.wait, lambda: delivered)
-        with pytest.raises(TimeoutError):
-            await worker.wait_while_receiving(asyncio.Event().wait, lambda: delivered)
-
-    asyncio.run(main())
+# 受信が遅いだけの相手を待ち、止まった相手を切ることは、期限が 30 秒なので
+# src/multiplex.rs の waits_only_while_data_moves が時間を進めて見る。
 
 
 @pytest.mark.parametrize("alpn", [None, "http/1.1", "h2"])
@@ -201,11 +244,11 @@ def test_client_that_stops_reading_does_not_delay_shutdown(tmp_path, alpn):
 # --- upstream との受け渡し -----------------------------------------------------
 
 
-def test_underscore_headers_do_not_reach_the_upstream(tmp_path):
+def test_ambiguous_header_names_do_not_reach_the_upstream(tmp_path):
     origin = Origin()
 
     def reflect(conn, recorded):
-        names = ("X_Forwarded_Host", "X_Real_IP")
+        names = ("X_Forwarded_Host", "X_Real_IP", "X.Forwarded.Host")
         body = ",".join(recorded.header(n) or "-" for n in names)
         conn.sendall(reply(body.encode(), headers=("Cache-Control: max-age=60",)))
 
@@ -213,8 +256,12 @@ def test_underscore_headers_do_not_reach_the_upstream(tmp_path):
     try:
         with server(tmp_path, proxy("/c", origin, CACHE) + proxy("/p", origin)) as site:
             for path in ("/c/who", "/p/who"):
-                headers = {"X_Forwarded_Host": "evil.example", "X_Real_IP": "10.0.0.1"}
-                assert fetch(site["port"], path, headers).body == b"-,-"
+                headers = {
+                    "X_Forwarded_Host": "evil.example",
+                    "X_Real_IP": "10.0.0.1",
+                    "X.Forwarded.Host": "evil.example",
+                }
+                assert fetch(site["port"], path, headers).body == b"-,-,-"
     finally:
         origin.close()
 
@@ -245,71 +292,141 @@ def test_fastcgi_head_does_not_claim_an_empty_body(tmp_path):
     assert lengths == [True, False]
 
 
+def _status_from_upstream(tmp_path, code: int) -> bytes:
+    """upstream が code を返したときの、クライアントへのステータス行。"""
+    origin = Origin()
+    origin.handlers["/s"] = reply(b"x", f"{code} Custom")
+    try:
+        with server(tmp_path, proxy("/p", origin)) as site:
+            with connect(site["port"]) as sock:
+                sock.sendall(
+                    b"GET /p/s HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+                )
+                return Reader(sock).rest().split(b"\r\n")[0]
+    finally:
+        origin.close()
+
+
 @pytest.mark.parametrize("status", [299, 420, 499, 520, 599])
-def test_unlisted_status_codes_are_kept(status):
-    line = HTTPResponse(status, body="x").to_bytes().split(b"\r\n")[0]
+def test_unlisted_status_codes_are_kept(tmp_path, status):
+    line = _status_from_upstream(tmp_path, status)
     assert line.startswith(f"HTTP/1.1 {status} ".encode())
 
 
 @pytest.mark.parametrize("status", [199, 600, 999])
-def test_impossible_status_codes_become_500(status):
-    assert HTTPResponse(status, body="x").to_bytes().startswith(b"HTTP/1.1 500 ")
+def test_impossible_status_codes_become_502(tmp_path, status):
+    # Python 版は応答の組み立てで 500 にしていた。Rust 版は upstream の異常として 502
+    assert _status_from_upstream(tmp_path, status).startswith(b"HTTP/1.1 502 ")
 
 
-def test_repeated_header_lines_are_limited_before_merging():
-    head = b"GET / HTTP/1.1\r\nHost: a\r\n%s\r\n"
-    assert parse_request(head % (b"a: 1\r\n" * 254), "-").headers["a"].count("1") == 254
-    with pytest.raises(HttpError) as error:
-        parse_request(head % (b"a: 1\r\n" * 255), "-")
-    assert error.value.status == 400
+def test_repeated_header_lines_are_limited_before_merging(tmp_path):
+    origin = Origin()
+    try:
+        with server(tmp_path, proxy("/p", origin)) as site:
+
+            def send(count):
+                head = (
+                    b"GET /p/h HTTP/1.1\r\nHost: a\r\n"
+                    + b"a: 1\r\n" * count
+                    + b"\r\n"
+                )
+                with connect(site["port"]) as sock:
+                    sock.sendall(head)
+                    return Reader(sock).response().status
+
+            # Host と合わせて 255 行まで
+            assert send(254) == 200
+            (received,) = origin.requests
+            assert "".join(received.all("a")).count("1") == 254
+            assert send(255) == 400
+            assert len(origin.requests) == 1
+    finally:
+        origin.close()
 
 
 # --- ログと設定 ---------------------------------------------------------------
 
 
-def _write_lines(path, name, count):
-    handler = _SharedRotatingFileHandler(path, maxBytes=20_000, backupCount=20)
-    for number in range(count):
-        record = logging.LogRecord("a", 20, "", 0, f"{name}-{number:05d}", (), None)
-        handler.emit(record)
-    handler.close()
+def test_log_rotation_under_concurrent_requests_loses_nothing(tmp_path):
+    (tmp_path / "www").mkdir()
+    port = free_port()
+    logs = tmp_path / "logs"
+    config = f"""
+global {{
+  admin {{ socket = "{tmp_path}/admin.sock" }}
+  logging {{
+    log_dir = "{logs}"
+    access_log_file = "access.log"
+    access_format = "%(url)s"
+    max_bytes = 20000
+    backup_count = 20
+  }}
+}}
+server "t" {{
+  port = {port}
+  root = "{tmp_path}/www"
+  route "/" {{ type = "static" }}
+}}
+"""
 
+    def write(name):
+        with connect(port, timeout=30) as sock:
+            reader = Reader(sock)
+            for start in range(0, 4000, 100):
+                sock.sendall(
+                    "".join(
+                        f"GET /{name}-{n:05d} HTTP/1.1\r\nHost: a\r\n\r\n"
+                        for n in range(start, start + 100)
+                    ).encode()
+                )
+                for _ in range(100):
+                    assert reader.response().status == 404
 
-def test_log_rotation_across_processes_loses_nothing(tmp_path):
-    context = multiprocessing.get_context("fork")
-    path = str(tmp_path / "access.log")
-    writers = [
-        context.Process(target=_write_lines, args=(path, name, 4000)) for name in "abcdef"
-    ]
-    for process in writers:
-        process.start()
-    for process in writers:
-        process.join(60)
-        assert process.exitcode == 0
-    files = sorted(tmp_path.iterdir())
-    lines = [line for file in files for line in file.read_text().splitlines()]
-    assert len(lines) == len(set(lines)) == 24_000
+    def lines():
+        files = sorted(logs.glob("access.log*"))
+        return files, [line for f in files for line in f.read_text().splitlines()]
+
+    with run_server(config, tmp_path, port):
+        with ThreadPoolExecutor(6) as pool:
+            list(pool.map(write, "abcdef"))
+    files, written = lines()
+    assert len(written) == len(set(written)) == 24_000
     # 1 回の超過で 1 世代だけ送られ、どの世代もほぼ上限まで使われている
-    assert len(files) <= 24_000 * 8 // 20_000 + 2
+    assert len(files) <= 24_000 * 9 // 20_000 + 2
+    assert all(f.stat().st_size <= 20_000 for f in files)
 
 
-def test_case_insensitive_root_is_reported(tmp_path, monkeypatch):
-    (tmp_path / "index.html").write_text("x")
-    text = """server "a" {
+def test_case_insensitive_root_is_reported(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "index.html").write_text("x")
+    config = tmp_path / "check.hcl"
+    config.write_text(
+        f"""server "a" {{
   port = 8080
-  root = "%s"
-  route "/admin" {
+  root = "{root}"
+  route "/admin" {{
     type = "static"
-    security { deny_all = true }
-  }
-}""" % tmp_path.as_posix()
-    config = AppConfig.load(parse_config(text, "test.hcl"))
-    assert file_warnings(config) == []
-
-    exists, samefile = os.path.exists, os.path.samefile
-    monkeypatch.setattr(os.path, "exists", lambda p: exists(str(p).lower()) or exists(p))
-    monkeypatch.setattr(
-        os.path, "samefile", lambda a, b: a.lower() == b.lower() or samefile(a, b)
+    security {{ deny_all = true }}
+  }}
+}}
+"""
     )
-    (warning,) = file_warnings(config)
+
+    def warnings():
+        result = subprocess.run(
+            [BINARY, "check", "--config", str(config)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        output = result.stdout + result.stderr
+        return [line for line in output.splitlines() if "letter case" in line]
+
+    assert warnings() == []
+    # 別の綴りが同じファイルを指す状態を、hard link で再現する
+    os.link(root / "index.html", root / "INDEX.HTML")
+    (warning,) = warnings()
     assert "/admin" in warning

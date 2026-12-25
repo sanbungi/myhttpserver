@@ -30,6 +30,11 @@ from tests.harness import free_port, make_self_signed_cert, run_server
 SECRET = b"TOP-SECRET-7f3a"
 SOURCE = b"<?php $password = 'hunter2'; ?>"
 MB = 1024 * 1024
+MALFORMED_FIELDS = {
+    "bare-cr": b"X-A: 1\rInjected: yes",
+    "bad-name": b"Bad Name: 1",
+    "nul": b"X-Nul: a\x00b",
+}
 
 # ---------------------------------------------------------------------------
 # ヘルパー
@@ -38,7 +43,7 @@ MB = 1024 * 1024
 
 @contextmanager
 def server(directory: Path, routes: str, *, cert=None, global_extra="", per_ip=500):
-    """1 worker のサーバーを起動し、接続先と master の Popen を返す。cert があれば TLS + HTTP/3。"""
+    """サーバーを起動し、接続先と Popen を返す。cert があれば TLS + HTTP/3。"""
     port = free_port()
     webroot = directory / "www"
     webroot.mkdir(exist_ok=True)
@@ -118,15 +123,6 @@ def listening_sockets() -> dict:
                 if fields[3] == "0A":
                     found[f"socket:[{fields[9]}]"] = int(fields[1].rpartition(":")[2], 16)
     return found
-
-
-def worker_pid(site) -> int:
-    """port を待ち受けているプロセス。worker は forkserver の子なので親子関係では探せない。"""
-    wanted = {link for link, port in listening_sockets().items() if port == site["port"]}
-    for entry in os.listdir("/proc"):
-        if entry.isdigit() and int(entry) != site["proc"].pid and wanted & _socket_links(int(entry)):
-            return int(entry)
-    raise RuntimeError("worker process not found")
 
 
 def rss(pid: int, field: str = "VmRSS") -> int:
@@ -228,12 +224,14 @@ def backends(tmp_path_factory):
         origin.handlers[path] = _per_user(headers)
 
     async def app(request, connection):
-        if request.params.get("QUERY_STRING") == "inject":
+        query = request.params.get("QUERY_STRING")
+        if query in MALFORMED_FIELDS:
+            field = MALFORMED_FIELDS[query]
+            await connection.respond(b"Content-Type: text/plain\r\n" + field + b"\r\n\r\nbody")
+            return
+        if query == "inject":
             await connection.respond(
                 b"Content-Type: text/plain\r\n"
-                b"X-A: 1\rInjected: yes\r\n"
-                b"Bad Name: 1\r\n"
-                b"X-Nul: a\x00b\r\n"
                 b"X-Sendfile: /etc/passwd\r\n"
                 b"X-Accel-Redirect: /admin\r\n"
                 b"X-LIGHTTPD-send-file: /etc/passwd\r\n"
@@ -597,11 +595,17 @@ def test_fastcgi_params_cannot_be_forged_by_headers(plain, seen):
 def test_fastcgi_app_cannot_inject_headers_or_sendfile(plain):
     res = fetch(plain["port"], "/php/index.php?inject")
     names = {k.lower() for k, _ in res.fields}
-    forbidden = {"injected", "bad name", "x-nul", "x-sendfile", "x-accel-redirect",
-                 "x-lighttpd-send-file", "transfer-encoding", "x-gone"}  # fmt: skip
+    forbidden = {"x-sendfile", "x-accel-redirect", "x-lighttpd-send-file", "transfer-encoding", "x-gone"}
     assert res.status == 200 and res.body == b"body"
     assert not names & forbidden, res.fields
-    assert all("\r" not in v for _, v in res.fields)
+
+
+@pytest.mark.parametrize("name", MALFORMED_FIELDS)
+def test_malformed_fastcgi_header_fails_the_response(plain, name):
+    """読み捨てると、保存を禁じる Cache-Control や Set-Cookie を見落とす。"""
+    res = fetch(plain["port"], f"/php/index.php?{name}")
+    assert res.status == 502
+    assert not {"injected", "bad name", "x-nul"} & {k.lower() for k, _ in res.fields}
 
 
 def test_php_source_is_not_served_by_any_spelling(plain, seen):
@@ -696,7 +700,7 @@ def test_log_lines_cannot_be_forged(plain):
 def test_admin_socket_is_private_local_and_survives_garbage(plain):
     path = plain["dir"] / "admin.sock"
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    links = _socket_links(plain["proc"].pid) | _socket_links(worker_pid(plain))
+    links = _socket_links(plain["proc"].pid)
     assert {port for link, port in listening_sockets().items() if link in links} == {plain["port"]}
 
     payloads = [
@@ -789,7 +793,7 @@ def test_unfinished_tls_handshakes_respect_the_per_ip_limit(tmp_path):
     """ハンドシェイク前の接続にも max_connections_per_ip か同等の上限が要る。"""
     cert = make_self_signed_cert(tmp_path)
     with server(tmp_path, 'route "/" { type = "static" }', cert=cert, per_ip=10) as site:
-        pid = worker_pid(site)
+        pid = site["proc"].pid
         time.sleep(0.3)
         before = rss(pid)
         held = []
@@ -899,7 +903,7 @@ def test_zero_window_streams_hold_bounded_memory(tmp_path):
     origin = _payload_origin(1000 * 1000)
     try:
         with server(tmp_path, proxy("/up", origin), cert=make_self_signed_cert(tmp_path), per_ip=20) as site:
-            pid = worker_pid(site)
+            pid = site["proc"].pid
             assert tls_fetch(site, "/up/big").status == 200
             before = rss(pid)
             with stalled(site, "/up/big?s=1", connections=3, streams=100):
@@ -924,7 +928,7 @@ def test_upstream_gzip_bomb_has_bounded_memory(tmp_path, backend, limit):
     origin.handlers["/warm"] = reply(b"ok", headers=("Content-Type: text/plain",))
     try:
         with server(tmp_path, proxy("/up", origin, backend=backend)) as site:
-            pid = worker_pid(site)
+            pid = site["proc"].pid
             assert fetch(site["port"], "/up/warm").status == 200
             reset_peak(pid)
             before = rss(pid)
@@ -946,8 +950,8 @@ def _frame(kind: int, flags: int, stream_id: int, payload: bytes) -> bytes:
 
 
 def _h2_flood(site, data: bytes) -> int:
-    """生のフレーム列を送りつけ、worker の RSS 増分を返す。"""
-    pid = worker_pid(site)
+    """生のフレーム列を送りつけ、サーバーの RSS 増分を返す。"""
+    pid = site["proc"].pid
     before = rss(pid)
     with tls_connect(site, "h2") as sock:
         sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + _frame(4, 0, 0, b""))
@@ -1011,9 +1015,9 @@ def test_h2_server_reset_streams_still_count_against_concurrency(tmp_path):
                     received = reader.buffer
                 reached = len(origin.requests)
             assert tls_fetch(site, "/up/ok").status == 200
-        # GOAWAY(ENHANCE_YOUR_CALM): サーバー起因の RST も取り消しの上限に数えられた
+        # GOAWAY: 閉じたストリームへの DATA は接続エラーになる (PROTOCOL_ERROR か ENHANCE_YOUR_CALM)
         assert b"\x00\x00\x08\x07\x00\x00\x00\x00\x00" in received, "connection was not cut off"
-        assert received.endswith(b"\x00\x00\x00\x0b")
+        assert received.endswith((b"\x00\x00\x00\x01", b"\x00\x00\x00\x0b"))
         assert reached <= 250, f"{reached} upstream requests from one connection"
     finally:
         origin.close()
@@ -1024,7 +1028,7 @@ def test_h3_oversized_header_frame_is_not_buffered_without_limit(tmp_path):
     cert = make_self_signed_cert(tmp_path)
     total = 24 * MB
     with server(tmp_path, 'route "/" { type = "static" }', cert=cert) as site:
-        pid = worker_pid(site)
+        pid = site["proc"].pid
         outcome = {}
 
         async def scenario(client):

@@ -1,32 +1,22 @@
-"""FastCGI のレコード層、スクリプト解決、応答変換、エンドツーエンド。"""
+"""FastCGI のスクリプト解決、CGI 変数、応答変換、接続プール、エンドツーエンド。
+
+本物のサーバーを起動し、生の HTTP/1.1 で要求を送る。responder は同じイベントループで動かす。
+"""
 
 import asyncio
 import hashlib
 import json
-import logging
 import shutil
+import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 import pytest
 
-from src.server.config_model import (
-    FastCGIConfig,
-    RouteConfig,
-    ServerConfig,
-)
-from src.server.context import WorkerContext
-from src.server.fastcgi import encode_params, encode_stream, parse_address
-from src.server.protocol import HTTPRequest
-from src.server.router import resolve_route
-from tests.fcgi_responder import (
-    Responder,
-    decode_pairs,
-    record,
-    responder_thread,
-)
-from tests.harness import free_port, run_server
+from tests.fcgi_responder import Responder, echo_handler, record, responder_thread
+from tests.harness import BINARY, free_port, run_server
 
 
 def make_site(root: Path) -> Path:
@@ -54,68 +44,160 @@ def make_site(root: Path) -> Path:
     return root
 
 
+@dataclass
+class Reply:
+    status: int
+    headers: list[tuple[str, str]]
+    body: bytes = b""
+    complete: bool = True  # Content-Length / chunked の終端まで届いたか
+
+    def all(self, name):
+        return [v for k, v in self.headers if k.lower() == name.lower()]
+
+    def get(self, name):
+        return ", ".join(self.all(name)) or None
+
+
+async def read_head(reader) -> Reply:
+    lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+    headers = [line.split(":", 1) for line in lines[1:] if line]
+    return Reply(int(lines[0].split()[1]), [(k, v.strip()) for k, v in headers])
+
+
+def dechunk(data: bytes) -> tuple[bytes, bool]:
+    body = bytearray()
+    while b"\r\n" in data:
+        size, data = data.split(b"\r\n", 1)
+        length = int(size, 16)
+        if not length:
+            return bytes(body), True
+        body += data[:length]
+        data = data[length + 2 :]
+    return bytes(body), False
+
+
 class Env:
-    def __init__(self, server, ctx, responder, root):
-        self.server = server
-        self.ctx = ctx
+    def __init__(self, port, directory, responder, root):
+        self.port = port
+        self.directory = directory
         self.responder = responder
         self.root = root
 
-    @property
-    def pool(self):
-        return self.ctx.fastcgi_pool(self.server.routes[0].fastcgi)
-
-    def request(self, path, method="GET", headers=None, body=b""):
-        return HTTPRequest(
-            method=method,
-            path=path,
-            version="HTTP/1.1",
-            remote_addr="192.0.2.7",
-            remote_port=40000,
-            headers={"Host": "example.test:8080"} | (headers or {}),
-            body=body,
+    async def open(self, path, method="GET", headers=None, body=b"", source=None):
+        """要求を送り、(reader, writer) を返す。source は接続元アドレス。"""
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1",
+            self.port,
+            local_addr=(source, 0) if source else None,
         )
+        fields = {"Host": "example.test:8080", "Connection": "close"}
+        fields |= headers or {}
+        if body or method == "POST":
+            fields["Content-Length"] = str(len(body))
+        lines = [f"{method} {path} HTTP/1.1"]
+        lines += [f"{name}: {value}" for name, value in fields.items()]
+        writer.write("\r\n".join([*lines, "", ""]).encode("latin-1") + body)
+        return reader, writer
 
-    async def fetch(self, path, **kwargs):
-        response = await resolve_route(
-            self.request(path, **kwargs), self.server, ctx=self.ctx
-        )
-        body = response.body
-        if response.stream is not None:
-            body = b"".join([chunk async for chunk in response.stream])
-        await response.aclose()
-        return response, body
+    async def fetch(self, path, method="GET", **kwargs) -> Reply:
+        reader, writer = await self.open(path, method, **kwargs)
+        try:
+            reply = await read_head(reader)
+            data = bytearray()
+            try:
+                while chunk := await reader.read(65536):
+                    data += chunk
+            except ConnectionResetError:  # 途中で打ち切られた応答
+                reply.complete = False
+            data = bytes(data)
+        finally:
+            writer.close()
+        length = reply.get("Content-Length")
+        if method == "HEAD":
+            reply.body = data
+        elif reply.get("Transfer-Encoding") == "chunked":
+            reply.body, reply.complete = dechunk(data)
+        else:
+            reply.body = data
+            reply.complete &= length is None or len(data) == int(length)
+        return reply
 
     async def params(self, path, **kwargs):
-        response, body = await self.fetch(path, **kwargs)
-        assert response.status == 200, (path, response.status, body)
-        return json.loads(body)["params"]
+        reply = await self.fetch(path, **kwargs)
+        assert reply.status == 200, (path, reply.status, reply.body)
+        return json.loads(reply.body)["params"]
 
-    def assert_no_leak(self):
-        assert self.pool._slots._value == self.pool.config.max_connections
+    def log(self) -> str:
+        return (self.directory / "server.out").read_text(errors="replace")
 
-
-def run(tmp_path, scenario, handler=None, **options):
-    async def main():
-        responder = Responder(handler) if handler else Responder()
-        address = await responder.start()
-        root = make_site(tmp_path / "www")
-        options.setdefault("keep_alive", True)
-        config = FastCGIConfig(address=address, **options)
-        server = ServerConfig(
-            name="s",
-            host="127.0.0.1",
-            port=8080,
-            root=str(root),
-            routes=[RouteConfig(path="/", type="fastcgi", fastcgi=config)],
+    async def stats(self) -> dict:
+        command = [BINARY, "stats", "--json", "--config", "server.hcl"]
+        result = await asyncio.to_thread(
+            subprocess.run,
+            command,
+            cwd=self.directory,
+            capture_output=True,
+            check=True,
+            timeout=10,
         )
-        env = Env(server, WorkerContext(server), responder, root)
+        return json.loads(result.stdout)
+
+
+def server_config(directory, port, root, fastcgi) -> str:
+    block = "\n".join(
+        f"      {name} = {json.dumps(value)}" for name, value in fastcgi.items()
+    )
+    return f"""
+global {{
+  worker_processes = 1
+  max_body_size = "16MB"
+  max_connections_per_ip = 1000
+  graceful_timeout = "1s"
+  admin {{ socket = "{directory}/admin.sock" }}
+  logging {{ log_dir = "{directory}/logs" }}
+}}
+server "s" {{
+  host = "127.0.0.1"
+  port = {port}
+  root = "{root}"
+  route "/" {{
+    type = "fastcgi"
+    fastcgi {{
+{block}
+    }}
+  }}
+}}
+"""
+
+
+def run(tmp_path, scenario, handler=echo_handler, *, upstream=None, **options):
+    """options は fastcgi ブロックの設定。upstream は responder の代わりの接続処理。"""
+
+    async def main():
+        responder = backend = None
+        if upstream:
+            backend = await asyncio.start_server(upstream, "127.0.0.1", 0)
+            address = f"127.0.0.1:{backend.sockets[0].getsockname()[1]}"
+        else:
+            responder = Responder(handler)
+            address = await responder.start()
+        root = make_site(tmp_path / "www")
+        port = free_port()
+        fastcgi = {"address": address, "keep_alive": True} | options
+        config = server_config(tmp_path, port, root, fastcgi)
+        server = run_server(config, tmp_path, port)
         try:
-            async with asyncio.timeout(20):
-                await scenario(env)
+            await asyncio.to_thread(server.__enter__)
+            try:
+                async with asyncio.timeout(20):
+                    await scenario(Env(port, tmp_path, responder, root))
+            finally:
+                await asyncio.to_thread(server.__exit__, None, None, None)
         finally:
-            await env.ctx.aclose()
-            await responder.aclose()
+            if backend:
+                backend.close()
+            if responder:
+                await responder.aclose()
 
     asyncio.run(main())
 
@@ -134,49 +216,24 @@ async def until(predicate):
 
 
 # ---------------------------------------------------------------------------
-# レコード層
+# 設定
 # ---------------------------------------------------------------------------
 
 
-def test_params_encoding():
-    assert encode_params({"A": "B"}) == b"\x01\x01AB"
-    long_value = "v" * 200
-    assert encode_params({"N": long_value}) == b"\x01\x80\x00\x00\xc8N" + b"v" * 200
-    params = {"X" * 300: "y" * 70000, "E": "", "U": "é"}
-    assert decode_pairs(encode_params(params)) == params
-
-
-def test_stream_split_and_padding():
-    data = bytes(200_000)
-    encoded = encode_stream(5, 7, data)
-    position, total, lengths = 0, 0, []
-    while position < len(encoded):
-        length = int.from_bytes(encoded[position + 4 : position + 6], "big")
-        padding = encoded[position + 6]
-        assert (length + padding) % 8 == 0
-        lengths.append(length)
-        total += length
-        position += 8 + length + padding
-    assert total == len(data) and lengths[-1] == 0 and max(lengths) <= 0xFFFF
-    assert encode_stream(5, 1, b"") == record(5, 1)
-
-
-@pytest.mark.parametrize(
-    "address, expected",
-    [
-        ("unix:/run/php.sock", ("/run/php.sock", None, 0)),
-        ("127.0.0.1:9000", (None, "127.0.0.1", 9000)),
-        ("[::1]:9000", (None, "::1", 9000)),
-    ],
-)
-def test_parse_address(address, expected):
-    assert parse_address(address) == expected
-
-
 @pytest.mark.parametrize("address", ["", "unix:", "host", "::1:9000", "h:0", "h:x"])
-def test_parse_address_rejects(address):
-    with pytest.raises(ValueError):
-        parse_address(address)
+def test_fastcgi_address_rejects(tmp_path, address):
+    config = server_config(tmp_path, 8080, tmp_path, {"address": address})
+    path = tmp_path / "server.hcl"
+    path.write_text(config)
+    result = subprocess.run(
+        [BINARY, "check", "--config", str(path)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert "address" in result.stdout + result.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -223,11 +280,11 @@ def test_missing_script_never_reaches_fpm_as_requested(tmp_path, front_controlle
 
     async def scenario(env):
         for path in paths:
-            response, body = await env.fetch(path)
+            response = await env.fetch(path)
             if front_controller is None:
                 assert response.status == 404, path
             else:
-                params = json.loads(body)["params"]
+                params = json.loads(response.body)["params"]
                 assert params["SCRIPT_NAME"] == "/index.php", path
                 assert params["PATH_INFO"] == ""
                 assert params["REQUEST_URI"] == path
@@ -260,9 +317,9 @@ def test_missing_script_never_reaches_fpm_as_requested(tmp_path, front_controlle
 )
 def test_no_source_disclosure_or_traversal(tmp_path, path):
     async def scenario(env):
-        response, body = await env.fetch(path)
+        response = await env.fetch(path)
         assert response.status in (400, 404)
-        assert b"SECRET" not in body
+        assert b"SECRET" not in response.body
         assert env.responder.requests == []
 
     run(tmp_path, scenario, front_controller="/index.php")
@@ -270,14 +327,14 @@ def test_no_source_disclosure_or_traversal(tmp_path, path):
 
 def test_static_files_and_directory_redirect(tmp_path):
     async def scenario(env):
-        response, body = await env.fetch("/style.css")
-        assert response.status == 200 and body == b"SECRET style.css"
-        assert response.headers["Content-Type"].startswith("text/css")
-        response, _ = await env.fetch("/style.css", method="POST")
+        response = await env.fetch("/style.css")
+        assert response.status == 200 and response.body == b"SECRET style.css"
+        assert response.get("Content-Type").startswith("text/css")
+        response = await env.fetch("/style.css", method="POST")
         assert response.status == 405
-        response, _ = await env.fetch("/sub?a=1&b=2")
+        response = await env.fetch("/sub?a=1&b=2")
         assert response.status == 301
-        assert response.headers["Location"] == "/sub/?a=1&b=2"
+        assert response.get("Location") == "/sub/?a=1&b=2"
         assert env.responder.requests == []
 
     run(tmp_path, scenario)
@@ -290,7 +347,7 @@ def test_no_local_stat_with_remote_root(tmp_path):
         assert params["PATH_TRANSLATED"] == "/var/www/p"
         params = await env.params("/blog/")
         assert params["SCRIPT_NAME"] == "/blog/index.php"
-        response, _ = await env.fetch("/style.css")
+        response = await env.fetch("/style.css")
         assert response.status == 404
 
     run(tmp_path, scenario, check_script=False, root="/var/www/")
@@ -303,38 +360,45 @@ def test_no_local_stat_with_remote_root(tmp_path):
 
 def test_params_and_header_filtering(tmp_path):
     async def scenario(env):
-        params = await env.params(
+        reader, writer = await env.open(
             "/info.php?q=%20",
             method="POST",
             body=b"abc",
             headers={
                 "Proxy": "http://evil.test",
                 "X_Forwarded_For": "spoofed",
+                "X.Forwarded.For": "spoofed",
                 "X-Real-Thing": "yes",
                 "Content-Type": "text/plain",
-                "Content-Length": "999",
                 "Connection": "close, x-drop",
                 "X-Drop": "1",
                 "Authorization": "Basic Zm9vOmJhcg==",
             },
         )
+        remote_port = writer.get_extra_info("sockname")[1]
+        response = await read_head(reader)
+        body = await reader.read()
+        writer.close()
+        assert response.status == 200
+        params = json.loads(body)["params"]
         assert "HTTP_PROXY" not in params
         assert "HTTP_X_FORWARDED_FOR" not in params
+        assert "spoofed" not in params.values()
         assert "HTTP_CONNECTION" not in params and "HTTP_X_DROP" not in params
         assert "HTTP_CONTENT_LENGTH" not in params
         assert params["HTTP_X_REAL_THING"] == "yes"
         assert params["HTTP_AUTHORIZATION"].startswith("Basic ")
         assert params["HTTP_HOST"] == "example.test:8080"
         assert params["SERVER_NAME"] == "example.test"
-        assert params["SERVER_PORT"] == "8080"
+        assert params["SERVER_PORT"] == str(env.port)
         assert params["CONTENT_LENGTH"] == "3"
         assert params["CONTENT_TYPE"] == "text/plain"
         assert params["QUERY_STRING"] == "q=%20"
-        assert params["REMOTE_ADDR"] == "192.0.2.7"
-        assert params["REMOTE_PORT"] == "40000"
+        assert params["REMOTE_ADDR"] == "127.0.0.1"
+        assert params["REMOTE_PORT"] == str(remote_port)
         assert params["REDIRECT_STATUS"] == "200"
         assert "HTTPS" not in params
-        assert params["X_CUSTOM"] == f"192.0.2.7|example.test:8080|{env.root}"
+        assert params["X_CUSTOM"] == f"127.0.0.1|example.test:8080|{env.root}"
 
     run(
         tmp_path,
@@ -356,69 +420,50 @@ def test_non_ascii_path_is_utf8(tmp_path):
 
 def test_large_params_and_body(tmp_path):
     body = bytes(range(256)) * 20000  # 5 MB
+    long_value = "v" * 100_000  # PARAMS が複数のレコードに分かれる長さ
 
     async def scenario(env):
         for _ in range(2):
-            response, echoed = await env.fetch(
-                "/info.php?raw", method="POST", body=body
-            )
+            response = await env.fetch("/info.php?raw", method="POST", body=body)
             assert response.status == 200
-            assert hashlib.sha256(echoed).digest() == hashlib.sha256(body).digest()
-        params = await env.params("/info.php", headers={"X-Big": "b" * 150_000})
-        assert params["HTTP_X_BIG"] == "b" * 150_000
+            digest = hashlib.sha256(response.body).digest()
+            assert digest == hashlib.sha256(body).digest()
+        # ヘッダー全体の上限 (64 KiB) に収まる大きさ
+        params = await env.params("/info.php", headers={"X-Big": "b" * 60_000})
+        assert params["HTTP_X_BIG"] == "b" * 60_000
+        assert params["X_LONG"] == long_value
         assert env.responder.connections == 1
-        env.assert_no_leak()
 
-    run(tmp_path, scenario)
+    run(tmp_path, scenario, params={"X_LONG": long_value}, max_connections=1)
 
 
 def test_output_before_stdin_is_consumed_does_not_deadlock(tmp_path):
+    async def upstream(reader, writer):
+        async def drop_input():
+            while await reader.read(65536):
+                await asyncio.sleep(0)
+
+        # 入力を読まないうちから大量に出力する
+        await reader.readexactly(8)
+        payload = b"Content-Type: text/plain\n\n" + bytes(3 * 1024 * 1024)
+        for offset in range(0, len(payload), 60000):
+            writer.write(record(6, 1, payload[offset : offset + 60000]))
+        await writer.drain()
+        task = asyncio.create_task(drop_input())
+        await asyncio.sleep(0.3)
+        writer.write(record(3, 1, bytes(8)))
+        await task
+        writer.close()
+
     async def scenario(env):
-        response, body = await env.fetch(
-            "/info.php", method="POST", body=bytes(8 * 1024 * 1024)
-        )
-        assert response.status == 200 and len(body) == 3 * 1024 * 1024
-        env.assert_no_leak()
+        for _ in range(2):  # 2 回目は枠が返っていないと通らない
+            response = await env.fetch(
+                "/info.php", method="POST", body=bytes(8 * 1024 * 1024)
+            )
+            assert response.status == 200
+            assert len(response.body) == 3 * 1024 * 1024
 
-    async def main():
-        async def serve(reader, writer):
-            async def drop_input():
-                while await reader.read(65536):
-                    await asyncio.sleep(0)
-
-            # 入力を読まないうちから大量に出力する
-            await reader.readexactly(8)
-            payload = b"Content-Type: text/plain\n\n" + bytes(3 * 1024 * 1024)
-            for offset in range(0, len(payload), 60000):
-                writer.write(record(6, 1, payload[offset : offset + 60000]))
-            await writer.drain()
-            task = asyncio.create_task(drop_input())
-            await asyncio.sleep(0.3)
-            writer.write(record(3, 1, bytes(8)))
-            await task
-            writer.close()
-
-        server = await asyncio.start_server(serve, "127.0.0.1", 0)
-        root = make_site(tmp_path / "www")
-        config = FastCGIConfig(
-            address=f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        )
-        conf = ServerConfig(
-            name="s",
-            host="127.0.0.1",
-            port=80,
-            root=str(root),
-            routes=[RouteConfig(path="/", type="fastcgi", fastcgi=config)],
-        )
-        env = Env(conf, WorkerContext(conf), None, root)
-        try:
-            async with asyncio.timeout(10):
-                await scenario(env)
-        finally:
-            await env.ctx.aclose()
-            server.close()
-
-    asyncio.run(main())
+    run(tmp_path, scenario, upstream=upstream, keep_alive=False, max_connections=1)
 
 
 # ---------------------------------------------------------------------------
@@ -426,29 +471,44 @@ def test_output_before_stdin_is_consumed_does_not_deadlock(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_response_headers(tmp_path, caplog):
+def test_response_headers(tmp_path):
     raw = (
         b"Status: 201 Created\nContent-Type: text/plain\n"
         b"Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2\n"
-        b"X-Multi: one\nx-multi: two\nBad Name: x\nX-Ctl: a\x01b\n"
+        b"X-Multi: one\nx-multi: two\n"
         b"Connection: x-hop\nX-Hop: 1\nTransfer-Encoding: chunked\n"
         b"Server: PHP\nDate: now\nX-Sendfile: /etc/passwd\n"
         b"X-Accel-Redirect: /internal\nx-frame-options: SAMEORIGIN\n\r\nhello\n\nworld"
     )
+    # サーバーが付けるもの。値は下で個別に確かめる
+    added = {
+        "server",
+        "date",
+        "connection",
+        "content-length",
+        "x-content-type-options",
+        "referrer-policy",
+        "vary",
+    }
 
     async def scenario(env):
-        response, body = await env.fetch("/info.php")
+        response = await env.fetch("/info.php")
         assert response.status == 201
-        assert body == b"hello\n\nworld"
-        assert response.headers == {
-            "Content-Type": "text/plain",
-            "Set-Cookie": ["a=1; Path=/", "b=2"],
-            "X-Multi": "one, two",
-            "X-Frame-Options": "SAMEORIGIN",
-        }
+        assert response.body == b"hello\n\nworld"
+        names = {name.lower() for name, _ in response.headers} - added
+        assert names == {"content-type", "set-cookie", "x-multi", "x-frame-options"}
+        assert response.all("Content-Type") == ["text/plain"]
+        assert response.all("Set-Cookie") == ["a=1; Path=/", "b=2"]
+        assert response.all("X-Multi") == ["one, two"]
+        assert response.all("X-Frame-Options") == ["SAMEORIGIN"]
+        assert response.all("Server") == ["MyHTTPServer"]
+        assert response.all("Date") != ["now"] and len(response.all("Date")) == 1
+        assert response.all("Connection") == ["close"]
+        await until(
+            lambda: "X-Sendfile" in env.log() and "X-Accel-Redirect" in env.log()
+        )
 
     run(tmp_path, scenario, handler=output(raw))
-    assert "X-Sendfile" in caplog.text and "X-Accel-Redirect" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -461,7 +521,7 @@ def test_response_headers(tmp_path, caplog):
 )
 def test_status(tmp_path, raw, status):
     async def scenario(env):
-        response, _ = await env.fetch("/info.php")
+        response = await env.fetch("/info.php")
         assert response.status == status
 
     run(tmp_path, scenario, handler=output(raw))
@@ -474,8 +534,8 @@ def test_headers_split_across_records(tmp_path):
         await connection.end()
 
     async def scenario(env):
-        response, body = await env.fetch("/info.php")
-        assert response.headers["X-A"] == "1" and body == b"body"
+        response = await env.fetch("/info.php")
+        assert response.get("X-A") == "1" and response.body == b"body"
 
     run(tmp_path, scenario, handler=handler)
 
@@ -491,18 +551,27 @@ def test_headers_split_across_records(tmp_path):
         b"Status: abc\n\n",
         b"Status: 101\n\n",
         b"Bad Name: 1\n\n",
+        b"X-A: 1\nCache-Control : private\n\n",
+        b"X-A: 1\nCache-Control: private\x01\n\n",
         b"X-Big: " + b"a" * 70000 + b"\n\n",
     ],
     ids=lambda raw: repr(raw[:20]),
 )
 def test_malformed_output(tmp_path, raw):
     async def scenario(env):
-        response, _ = await env.fetch("/info.php")
-        assert response.status == 502
-        env.assert_no_leak()
-        assert env.ctx.stats.upstream_errors == {"fastcgi": 1}
+        for _ in range(2):  # 枠が返っていなければ 2 回目は 503 になる
+            response = await env.fetch("/info.php")
+            assert response.status == 502
+        stats = await env.stats()
+        assert stats["total"]["upstream_errors"] == {"fastcgi": 2}
 
-    run(tmp_path, scenario, handler=output(raw))
+    run(
+        tmp_path,
+        scenario,
+        handler=output(raw),
+        max_connections=1,
+        connect_timeout="500ms",
+    )
 
 
 @pytest.mark.parametrize(
@@ -525,90 +594,119 @@ def test_broken_protocol(tmp_path, raw, status):
         connection.close()
 
     async def scenario(env):
-        response, _ = await env.fetch("/info.php")
-        assert response.status == status
-        env.assert_no_leak()
-        assert env.pool._idle == []
+        for _ in range(2):
+            response = await env.fetch("/info.php")
+            assert response.status == status
+        assert env.responder.connections == 2  # 壊れた接続は使い回さない
 
-    run(tmp_path, scenario, handler=handler)
+    run(tmp_path, scenario, handler=handler, max_connections=1)
 
 
-def test_stderr_is_logged_not_sent(tmp_path, caplog):
+def test_stderr_is_logged_not_sent(tmp_path):
     async def handler(request, connection):
         await connection.stderr(b"PHP Warning: x\nFAKE LOG LINE\x1b[31m" + b"z" * 9000)
         await connection.stdout(b"Content-Type: text/plain\n\nok")
         await connection.end(app_status=1)
 
     async def scenario(env):
-        _, body = await env.fetch("/info.php")
-        assert body == b"ok"
+        response = await env.fetch("/info.php")
+        assert response.body == b"ok"
+        await until(
+            lambda: (
+                "FastCGI stderr" in env.log() and "exited with status 1" in env.log()
+            )
+        )
+        (line,) = [s for s in env.log().split("\n") if "FastCGI stderr" in s]
+        message = line[line.index("FastCGI stderr") :]
+        assert "FAKE LOG LINE" in message  # 改行で別の行に分かれていない
+        assert "\x1b" not in message and len(message) < 4300
 
-    with caplog.at_level(logging.WARNING):
-        run(tmp_path, scenario, handler=handler)
-    (message,) = [m for m in caplog.messages if m.startswith("FastCGI stderr")]
-    assert "\n" not in message and "\x1b" not in message and len(message) < 4300
-    assert "exited with status 1" in caplog.text
+    run(tmp_path, scenario, handler=handler)
 
 
 def test_head_and_content_length(tmp_path):
     raw = b"Content-Type: text/plain\nContent-Length: 5\n\nhello"
 
     async def scenario(env):
-        response, body = await env.fetch("/info.php", method="HEAD")
-        assert response.head_length == 5 and body == b""
-        response, body = await env.fetch("/info.php")
-        assert body == b"hello"
+        response = await env.fetch("/info.php", method="HEAD")
+        assert response.get("Content-Length") == "5" and response.body == b""
+        response = await env.fetch("/info.php")
+        assert response.body == b"hello"
         assert env.responder.connections == 1
 
     run(tmp_path, scenario, handler=output(raw))
 
 
 def test_origin_content_encoding_is_kept(tmp_path):
-    raw = b"Content-Type: text/plain\nContent-Encoding: gzip\n\n\x1f\x8bxx"
+    payload = b"\x1f\x8b" + b"x" * 5000  # 圧縮の対象になる大きさ
+    raw = b"Content-Type: text/plain\nContent-Encoding: gzip\n\n" + payload
 
     async def scenario(env):
-        response, body = await env.fetch("/info.php")
-        assert response.headers["Content-Encoding"] == "gzip"
-        assert not response.compression_allowed and body == b"\x1f\x8bxx"
+        response = await env.fetch(
+            "/info.php", headers={"Accept-Encoding": "zstd, br, gzip"}
+        )
+        assert response.all("Content-Encoding") == ["gzip"]
+        assert response.complete and response.body == payload
 
     run(tmp_path, scenario, handler=output(raw))
 
 
-@pytest.mark.parametrize("extra", [b"", b"X-Accel-Buffering: no\n"])
-def test_large_response_streams(tmp_path, extra):
+@pytest.mark.parametrize(
+    "extra, first",
+    [(b"", 2 * 1024 * 1024), (b"X-Accel-Buffering: no\n", 10)],
+    ids=["large", "unbuffered"],
+)
+def test_large_response_streams(tmp_path, extra, first):
     payload = bytes(3 * 1024 * 1024)
+    head = b"Content-Type: text/plain\nContent-Length: %d\n" % len(payload)
+    received = asyncio.Event()
+
+    async def handler(request, connection):
+        await connection.stdout(head + extra + b"\n" + payload[:first])
+        await received.wait()
+        await connection.stdout(payload[first:])
+        await connection.end()
 
     async def scenario(env):
-        response = await resolve_route(
-            env.request("/info.php"), env.server, ctx=env.ctx
-        )
-        assert response.stream is not None and response.stream_length == len(payload)
-        assert sum([len(chunk) async for chunk in response.stream]) == len(payload)
-        await response.aclose()
-        env.assert_no_leak()
-        assert len(env.pool._idle) == 1
+        for _ in range(2):
+            received.clear()
+            reader, writer = await env.open("/info.php")
+            response = await read_head(reader)
+            assert response.get("Content-Length") == str(len(payload))
+            # 全体が出そろう前に本文が届く
+            start = await reader.readexactly(1)
+            received.set()
+            assert start + await reader.read() == payload
+            writer.close()
+        assert env.responder.connections == 1
 
-    raw = b"Content-Type: text/plain\nContent-Length: %d\n" % len(payload)
-    run(tmp_path, scenario, handler=output(raw + extra + b"\n" + payload))
+    run(tmp_path, scenario, handler=handler, max_connections=1)
 
 
 @pytest.mark.parametrize("declared, sent", [(10, 2_000_000), (3_000_000, 2_000_000)])
 def test_streamed_length_mismatch(tmp_path, declared, sent):
-    async def scenario(env):
-        response = await resolve_route(
-            env.request("/info.php"), env.server, ctx=env.ctx
-        )
-        if declared < sent:
-            assert response.body == bytes(declared) and response.stream is None
-        else:
-            with pytest.raises(Exception, match="shorter than"):
-                async for _ in response.stream:
-                    pass
-        await response.aclose()
-        env.assert_no_leak()
-
     raw = b"Content-Length: %d\n\n" % declared + bytes(sent)
-    run(tmp_path, scenario, handler=output(raw))
+
+    async def scenario(env):
+        for _ in range(2):  # 2 回目は枠が返っていないと 503 になる
+            response = await env.fetch("/info.php")
+            assert response.status == 200
+            assert response.get("Content-Length") == str(declared)
+            assert response.complete == (declared < sent)
+            if response.complete:
+                assert response.body == bytes(declared)
+            else:  # 打ち切られたと分かる
+                assert len(response.body) < declared
+        if declared > sent:
+            await until(lambda: "shorter than" in env.log())
+
+    run(
+        tmp_path,
+        scenario,
+        handler=output(raw),
+        max_connections=1,
+        connect_timeout="500ms",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -622,9 +720,8 @@ def test_keep_alive_reuse(tmp_path):
             await env.params("/info.php")
         assert env.responder.connections == 1
         assert [r.flags for r in env.responder.requests] == [1] * 5
-        env.assert_no_leak()
 
-    run(tmp_path, scenario)
+    run(tmp_path, scenario, max_connections=1)
 
 
 def test_keep_alive_disabled(tmp_path):
@@ -651,12 +748,12 @@ async def _drop_second_request(request, connection):
 def test_stale_connection_retry(tmp_path, method, status, connections):
     async def scenario(env):
         await env.fetch("/info.php")
-        response, _ = await env.fetch("/info.php", method=method)
+        response = await env.fetch("/info.php", method=method)
         assert response.status == status
         assert env.responder.connections == connections
-        env.assert_no_leak()
+        assert (await env.fetch("/info.php")).status == 200  # 枠は返っている
 
-    run(tmp_path, scenario, handler=_drop_second_request)
+    run(tmp_path, scenario, handler=_drop_second_request, max_connections=1)
 
 
 def test_no_retry_on_fresh_connection_or_after_partial_response(tmp_path):
@@ -670,13 +767,13 @@ def test_no_retry_on_fresh_connection_or_after_partial_response(tmp_path):
 
     async def scenario(env):
         await env.fetch("/info.php")
-        response, _ = await env.fetch("/info.php")
+        response = await env.fetch("/info.php")
         assert response.status == 502 and len(env.responder.requests) == 2
-        response, _ = await env.fetch("/info.php")
+        response = await env.fetch("/info.php")
         assert response.status == 502 and len(env.responder.requests) == 3
-        env.assert_no_leak()
+        assert (await env.fetch("/info.php")).status == 200
 
-    run(tmp_path, scenario, handler=handler)
+    run(tmp_path, scenario, handler=handler, max_connections=1)
 
 
 def test_idle_connection_closed_by_application(tmp_path):
@@ -686,62 +783,65 @@ def test_idle_connection_closed_by_application(tmp_path):
 
     async def scenario(env):
         await env.fetch("/info.php")
-        await until(lambda: env.pool._idle and env.pool._idle[0].reader.at_eof())
-        response, body = await env.fetch("/info.php", method="POST")
-        assert response.status == 200 and body == b"ok"
+        await asyncio.sleep(0.2)  # 切断がサーバーに届くまで (外からは観測できない)
+        response = await env.fetch("/info.php", method="POST")
+        assert response.status == 200 and response.body == b"ok"
 
     run(tmp_path, scenario, handler=handler)
 
 
 async def _hang(request, connection):
-    await connection.wait_closed_by_peer()
+    if request.params["QUERY_STRING"] == "ok":
+        await connection.respond(b"Content-Type: text/plain\n\nok")
+    else:
+        await connection.wait_closed_by_peer()
 
 
 def test_timeout(tmp_path):
     async def scenario(env):
-        response, _ = await env.fetch("/info.php")
+        response = await env.fetch("/info.php")
         assert response.status == 504
-        env.assert_no_leak()
         await until(lambda: env.responder.peer_closed == 1)
+        assert (await env.fetch("/info.php?ok")).status == 200
 
-    run(tmp_path, scenario, handler=_hang, timeout=0.2)
+    run(tmp_path, scenario, handler=_hang, timeout="200ms", max_connections=1)
 
 
 def test_connect_failure(tmp_path):
     async def scenario(env):
-        env.server.routes[0].fastcgi.address = f"127.0.0.1:{free_port()}"
-        response, _ = await env.fetch("/info.php")
-        assert response.status == 502
-        env.assert_no_leak()
+        for _ in range(2):
+            response = await env.fetch("/info.php")
+            assert response.status == 502
 
-    run(tmp_path, scenario)
+    run(
+        tmp_path,
+        scenario,
+        address=f"127.0.0.1:{free_port()}",
+        max_connections=1,
+        connect_timeout="500ms",
+    )
 
 
-def test_pool_exhaustion_and_cancellation(tmp_path):
+def test_pool_exhaustion_returns_503(tmp_path):
     async def scenario(env):
         first = asyncio.create_task(env.fetch("/info.php"))
         await until(lambda: len(env.responder.requests) == 1)
-        response, _ = await env.fetch("/info.php")
+        # 同じ IP は upstream の枠 (gate) で待たされるので、別の IP から送る
+        response = await env.fetch("/info.php", source="127.0.0.2")
         assert response.status == 503
-
-        # 待ち行列で取り消されてもスロットは減らない
-        waiting = asyncio.create_task(env.fetch("/info.php"))
-        await asyncio.sleep(0.05)
-        for task in (waiting, first):
-            task.cancel()
-        results = await asyncio.gather(first, waiting, return_exceptions=True)
-        assert all(isinstance(r, asyncio.CancelledError) for r in results)
-        env.assert_no_leak()
-        assert env.pool._idle == []
+        assert len(env.responder.requests) == 1
+        assert (await first).status == 504
         await until(lambda: env.responder.peer_closed == 1)
         assert env.responder.aborts == 1
+        assert (await env.fetch("/info.php?ok")).status == 200
 
     run(
         tmp_path,
         scenario,
         handler=_hang,
         max_connections=1,
-        connect_timeout=0.2,
+        connect_timeout="200ms",
+        timeout="1s",
     )
 
 
@@ -751,19 +851,18 @@ def test_early_close_aborts(tmp_path):
         await connection.wait_closed_by_peer()
 
     async def scenario(env):
-        for consume in (True, False):
-            response = await resolve_route(
-                env.request("/info.php"), env.server, ctx=env.ctx
-            )
+        for count, consume in enumerate((True, False), 1):
+            reader, writer = await env.open("/info.php")
+            assert (await read_head(reader)).status == 200
             if consume:
-                assert await anext(response.stream) == b"data: 1\n\n"
-            await response.aclose()
-            env.assert_no_leak()
-            assert env.pool._idle == []
-        await until(lambda: env.responder.peer_closed == 2)
+                await reader.readuntil(b"data: 1\n\n")
+            writer.close()
+            # 次の要求が通るのは、枠が返ってから
+            await until(lambda n=count: env.responder.peer_closed == n)
         assert env.responder.aborts == 2
+        assert env.responder.connections == 2
 
-    run(tmp_path, scenario, handler=handler)
+    run(tmp_path, scenario, handler=handler, max_connections=1)
 
 
 def test_many_concurrent_requests(tmp_path):
@@ -774,10 +873,9 @@ def test_many_concurrent_requests(tmp_path):
                 for i in range(200)
             )
         )
-        for i, (response, body) in enumerate(results):
-            assert response.status == 200 and body == str(i).encode() * 100
+        for i, response in enumerate(results):
+            assert response.status == 200 and response.body == str(i).encode() * 100
         assert env.responder.connections <= 4
-        env.assert_no_leak()
 
     run(tmp_path, scenario, max_connections=4)
 

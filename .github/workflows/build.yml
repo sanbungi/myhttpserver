@@ -1,0 +1,41 @@
+name: Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          tar -czf myhttpserver-linux-x86_64.tar.gz -C target/release myhttpserver
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: myhttpserver-${{ github.run_id }}-${{ github.run_attempt }}
+          path: myhttpserver-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: myhttpserver-linux-x86_64.tar.gz
+          generate_release_notes: true

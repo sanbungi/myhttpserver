@@ -5,6 +5,7 @@ import gzip
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -17,6 +18,7 @@ import h2.config
 import h2.connection
 import h2.errors
 import h2.events
+import h2.settings
 import httpx
 import pytest
 from aioquic.asyncio.client import connect
@@ -24,6 +26,7 @@ from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from aioquic.quic.events import ConnectionTerminated, StreamReset
 
 from tests.harness import free_port, make_self_signed_cert, run_server
@@ -81,6 +84,7 @@ def site(tmp_path_factory):
     root.mkdir()
     (root / "index.html").write_text("<h1>hello multiplex</h1>" * 50)
     (root / "big.bin").write_bytes(os.urandom(BIG_SIZE))
+    (root / "medium.bin").write_bytes(os.urandom(60_000))
 
     origin = ThreadingHTTPServer(("127.0.0.1", 0), _Origin)
     threading.Thread(target=origin.serve_forever, daemon=True).start()
@@ -111,8 +115,8 @@ server "main" {{
   }}
 }}
 '''
-    with run_server(config, directory, port):
-        yield {"port": port, "cert": cert, "root": root}
+    with run_server(config, directory, port) as proc:
+        yield {"port": port, "cert": cert, "root": root, "proc": proc}
     origin.shutdown()
 
 
@@ -243,11 +247,15 @@ class _RawH2:
             self.flush()
 
     def status(self, stream_id) -> int:
-        events = self.events(
-            lambda e: isinstance(e, h2.events.ResponseReceived)
-            and e.stream_id == stream_id
-        )
-        return int(dict(events[-1].headers)[b":status"])
+        """構文違反として RST_STREAM で断られたものは 400 とみなす。"""
+        kinds = (h2.events.ResponseReceived, h2.events.StreamReset)
+        last = self.events(
+            lambda e: isinstance(e, kinds) and e.stream_id == stream_id
+        )[-1]
+        if isinstance(last, h2.events.StreamReset):
+            assert last.error_code == h2.errors.ErrorCodes.PROTOCOL_ERROR
+            return 400
+        return int(dict(last.headers)[b":status"])
 
     def close(self):
         self.sock.close()
@@ -354,6 +362,41 @@ def test_h2_zero_window_does_not_block_other_streams(site):
         client.conn.increment_flow_control_window(1 << 20)
         client.flush()
         assert client.status(client.request(BASE)) == 200
+    finally:
+        client.close()
+
+
+def test_h2_reload_does_not_cut_off_a_slow_receiver(site):
+    """処理が済んでも、送信待ちのデータが残っている間は接続を閉じない。"""
+    context = _tls(site)
+    context.set_alpn_protocols(["h2"])
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+    raw.settimeout(5)
+    raw.connect(("127.0.0.1", site["port"]))
+    client = _RawH2.__new__(_RawH2)
+    client.sock = context.wrap_socket(raw, server_hostname="localhost")
+    client.conn = h2.connection.H2Connection(h2.config.H2Configuration())
+    client.conn.initiate_connection()
+    client.conn.update_settings(
+        {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 1 << 24}
+    )
+    client.conn.increment_flow_control_window(1 << 24)
+    client.flush()
+    try:
+        path = [*BASE[:3], (":path", "/medium.bin")]
+        streams = {client.request(path) for _ in range(40)}
+        time.sleep(0.5)
+        site["proc"].send_signal(signal.SIGHUP)
+        time.sleep(2.5)  # 読まずに、閉じる猶予の 1 秒を過ぎさせる
+        ended = set()
+
+        def finished(event):
+            if isinstance(event, h2.events.StreamEnded):
+                ended.add(event.stream_id)
+            return ended == streams
+
+        assert client.events(finished, timeout=10)[-1] is not None
     finally:
         client.close()
 
@@ -561,8 +604,6 @@ def test_h3_survives_a_flood_of_half_open_handshakes(site):
         sockets = []
         for _ in range(150):
             configuration = QuicConfiguration(is_client=True, alpn_protocols=H3_ALPN)
-            from aioquic.quic.connection import QuicConnection
-
             quic = QuicConnection(configuration=configuration)
             quic.connect(("127.0.0.1", site["port"]), now=time.monotonic())
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -583,6 +624,40 @@ def test_h3_survives_a_flood_of_half_open_handshakes(site):
     finally:
         for sock in sockets:
             sock.close()
+
+
+def test_h3_connection_opened_just_before_reload_is_served(site):
+    async def scenario(client):
+        site["proc"].send_signal(signal.SIGHUP)
+        await asyncio.sleep(0.3)
+        assert (await client.fetch("/"))[0] == 200
+
+    _h3(site, scenario)
+
+
+def test_h3_client_that_forbids_the_control_stream_is_dropped(site, monkeypatch):
+    """制御ストリームを開かせない相手が、PING だけで接続を持ち続けられない。"""
+    original = QuicConnection.__init__
+
+    def forbid(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._local_max_streams_uni.value = self._local_max_streams_uni.sent = 0
+
+    monkeypatch.setattr(QuicConnection, "__init__", forbid)
+
+    async def scenario(client):
+        async def ping():
+            while True:
+                await client.ping()
+                await asyncio.sleep(0.5)
+
+        pinging = asyncio.create_task(ping())
+        try:
+            await asyncio.wait_for(client.terminated.wait(), 10)
+        finally:
+            pinging.cancel()
+
+    _h3(site, scenario)
 
 
 def test_alt_svc_port_is_really_http3(site):

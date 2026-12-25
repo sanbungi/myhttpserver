@@ -1,16 +1,18 @@
 """静的配信と FileCache を壊しに行く。"""
 
-import asyncio
+import base64
 import gzip
+import json
 import os
 import shutil
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 import zstandard
 
-from src.server.FileCache import FileCache
 from tests.advanced.test_request_parsing import Reader, connect, fetch, started_server
 
 TEXT = b"".join(b"line %05d of compressible text\n" % i for i in range(200))
@@ -379,71 +381,98 @@ def test_many_tiny_ranges_do_not_amplify(port):
     assert len(res.body) <= 20000, f"{len(res.body)} bytes for a 10000 byte file"
 
 
-# --- FileCache 単体 -----------------------------------------------------------
+# --- ファイルキャッシュの勘定 --------------------------------------------------
+
+# 1 件あたりの勘定は本体 + 512 バイト (src/file_cache.rs)
 
 
-def _assert_accounting(cache: FileCache):
-    assert cache.stats()["bytes"] == sum(e.charged for e in cache._entries.values())
+@contextmanager
+def cached_server(directory, options: str, files: dict):
+    """file_cache の設定を変えて起動し、(port, 統計を読む関数) を返す。"""
+    root = directory / "www"
+    root.mkdir()
+    for name, content in files.items():
+        (root / name).write_bytes(content)
+    routes = """
+  route "/" { type = "static" }
+  route "/status" { type = "status" }
+"""
+    cache = f'file_cache {{ revalidate = "0s" {options} }}'
+    with started_server(directory, routes, global_extra=cache) as port:
+
+        def stats():
+            body = fetch(port, "/status").body
+            return json.loads(body)["servers"]["t"]["file_cache"]
+
+        yield port, stats
 
 
 def test_lru_eviction_and_byte_accounting(tmp_path):
-    for name in "abcd":
-        (tmp_path / name).write_bytes(name.encode() * 1000)
+    # 圧縮しても大きい内容にして、圧縮版の追加で上限を超えさせる
+    text = base64.b64encode(os.urandom(750))
+    files = {f"{n}.txt": n.encode() * 1000 for n in "abc"} | {"d.txt": text}
+    # Rust 版は上限の 9 割まで捨てるので、3 件 (4536) が残る上限にする
+    options = 'max_size = 5100 max_file_size = 2000'
+    with cached_server(tmp_path, options, files) as (port, stats):
 
-    async def scenario():
-        cache = FileCache(max_size=4600, max_file_size=2000, revalidate=0)
-        get = lambda n: cache.get(str(tmp_path / n))  # noqa: E731
+        def get(name, **headers):
+            time.sleep(0.02)  # 使った順は、タイマー割り込み (1〜10ms) の粗さで覚えている
+            return fetch(port, f"/{name}.txt", headers)
+
         for name in "abc":
-            await get(name)
-        await get("a")  # b が最古になる
-        await get("d")
-        assert sorted(os.path.basename(p) for p in cache._entries) == ["a", "c", "d"]
-        assert cache.stats()["evictions"] == 1
-        _assert_accounting(cache)
+            get(name)
+        get("a")  # b が最古になる
+        get("d")
+        now = stats()
+        assert (now["entries"], now["evictions"], now["bytes"]) == (3, 1, 3 * 1512)
+        for name in "acd":
+            before = stats()
+            get(name)
+            assert stats()["hits"] == before["hits"] + 1, name
+        before = stats()
+        get("b")
+        assert stats()["misses"] == before["misses"] + 1
 
-        entry = await get("d")
-        entry.variants["gzip"] = b"v" * 1500
-        await get("d")
-        assert cache.stats()["bytes"] <= 4600
-        assert entry.charged == 512 + 1000 + 1500
-        _assert_accounting(cache)
+        # 圧縮版も勘定に入り、上限を超えれば捨てる
+        get("d")
+        before = stats()
+        packed = get("d", **{"Accept-Encoding": "gzip"})
+        assert packed.header("content-encoding") == "gzip"
+        now = stats()
+        assert now["evictions"] > before["evictions"]
+        assert now["bytes"] <= 5100
+        assert now["bytes"] == now["entries"] * 1512 + len(packed.body)
 
-        (tmp_path / "d").write_bytes(b"new")
-        assert (await get("d")).variants == {}
-        _assert_accounting(cache)
+        # 書き換えると圧縮版ごと勘定から外れる
+        (tmp_path / "www" / "d.txt").write_bytes(b"new")
+        assert get("d", **{"Accept-Encoding": "gzip"}).body == b"new"
+        now = stats()
+        assert now["bytes"] == (now["entries"] - 1) * 1512 + 515
+
         for name in "abcd":
-            (tmp_path / name).unlink(missing_ok=True)
-            assert await get(name) is None
-        assert cache.stats()["bytes"] == 0
-
-    asyncio.run(scenario())
+            (tmp_path / "www" / f"{name}.txt").unlink()
+            assert get(name).status == 404
+        now = stats()
+        assert (now["entries"], now["bytes"]) == (0, 0)
 
 
 def test_concurrent_misses_keep_accounting(tmp_path):
-    path = tmp_path / "f"
-    path.write_bytes(b"x" * 200_000)
-
-    async def scenario():
-        cache = FileCache(max_size=10_000_000, revalidate=0)
-        entries = await asyncio.gather(*[cache.get(str(path)) for _ in range(8)])
-        assert all(e.body == path.read_bytes() for e in entries)
-        _assert_accounting(cache)
-        assert cache.stats()["bytes"] == 200_512
-
-    asyncio.run(scenario())
+    content = b"x" * 200_000
+    with cached_server(tmp_path, 'max_size = "10m"', {"f": content}) as (port, stats):
+        with ThreadPoolExecutor(8) as pool:
+            bodies = list(pool.map(lambda _: fetch(port, "/f").body, range(8)))
+        assert bodies == [content] * 8
+        now = stats()
+        assert (now["entries"], now["bytes"]) == (1, 200_512)
 
 
 def test_oversized_file_is_not_held_in_memory(tmp_path):
-    path = tmp_path / "f"
-    path.write_bytes(b"x" * 5000)
-
-    async def scenario():
-        cache = FileCache(max_size=10_000, max_file_size=1000)
-        entry = await cache.get(str(path))
-        assert entry.body is None and entry.size == 5000
-        assert cache.stats()["bytes"] == 512
-
-    asyncio.run(scenario())
+    options = "max_size = 10000 max_file_size = 1000"
+    content = b"x" * 5000
+    with cached_server(tmp_path, options, {"f": content}) as (port, stats):
+        assert fetch(port, "/f").body == content
+        now = stats()
+        assert (now["entries"], now["bytes"]) == (1, 512)
 
 
 def test_autoindex_with_non_utf8_filename(tmp_path):

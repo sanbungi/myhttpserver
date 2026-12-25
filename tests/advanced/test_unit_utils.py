@@ -1,339 +1,359 @@
-"""src/server 向け単体テスト。
+"""RFC 2616 の主要要件と、ルーティングの小さな決まりを実サーバーで検証する。
 
-RFC 2616 の主要要件を新 async 実装レイヤーで検証する:
 - Section 4 / 5.1: Request-Line と Request-URI 解析
 - Section 8.1: HTTP/1.1 の持続接続前提
 - Section 9.2: OPTIONS
 - Section 14.23: Host ヘッダー要件
 """
 
-import asyncio
+import gzip
+import socket
 import ssl
-from pathlib import Path
-from types import SimpleNamespace
+import subprocess
 
 import pytest
 
-from src.server.config_model import HeadersConfig
-from src.server.core import _resolve_tls_min_version
-from src.server.protocol import HttpError, HTTPRequest, HTTPResponse, parse_request
-from src.server.router import (
-    _apply_backend_headers,
-    _sanitize_proxy_path,
-    apply_response_headers_from_config,
-    build_server_file_path,
-    find_best_route,
-    get_content_type,
-    get_preferred_encoding,
-    normalize_request_path,
-    resolve_route,
+from tests.advanced.test_request_parsing import (
+    Origin,
+    Reader,
+    connect,
+    exchange,
+    fetch,
+    reply,
+    started_server,
 )
-from src.server.worker import vetify_request
+from tests.harness import BINARY, make_self_signed_cert
+
+TEXT = b"abcdef" * 100
+FILES = {
+    "index.html": b"INDEX",
+    "a/b/index.html": b"AB",
+    "hello.txt": b"hello",
+    "long.txt": TEXT,
+    "unknown": b"root",
+    "open/index.html": b"ok",
+}
+TYPES = [
+    ("image.jpg", "image/jpeg"),
+    ("image.avif", "image/avif"),
+    ("image.webp", "image/webp"),
+    ("movie.webm", "video/webm"),
+    ("movie.mp4", "video/mp4"),
+    ("font.woff2", "font/woff2"),
+    ("module.wasm", "application/wasm"),
+    ("site.webmanifest", "application/manifest+json; charset=utf-8"),
+]
+
+
+@pytest.fixture(scope="module")
+def env(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("utils")
+    files = FILES | {name: b"\x00\xff" + name.encode() for name, _ in TYPES}
+    for name, content in files.items():
+        path = directory / "www" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    origin = Origin()
+    backend = f'upstream = "http://127.0.0.1:{origin.port}"'
+    deny = 'security { deny_all = true\n ip_allow = ["10.0.0.0/24"] }'
+    routes = f"""
+  route "/" {{ type = "static" }}
+  route "/site1" {{
+    type = "raw"
+    respond {{ status = 200
+      body = "site1" }}
+  }}
+  route "/site1/assets" {{
+    type = "raw"
+    respond {{ status = 200
+      body = "assets" }}
+  }}
+  route "/admin" {{
+    type = "static"
+    {deny}
+  }}
+  route "/v1" {{
+    type = "proxy"
+    backend {{ {backend} }}
+    {deny}
+  }}
+  route "/open" {{
+    type = "static"
+    security {{ deny_all = false }}
+  }}
+  route "/p" {{
+    type = "proxy"
+    backend {{ {backend} }}
+  }}
+  route "/h" {{
+    type = "proxy"
+    backend {{
+      {backend}
+      headers {{
+        add = {{
+          "Host" = "$host"
+          "X-Forwarded-Host" = "$host"
+          "X-Forwarded-For" = "$remote_addr"
+        }}
+      }}
+    }}
+  }}
+"""
+    with started_server(directory, routes) as port:
+        yield port, origin
+    origin.close()
+
+
+@pytest.fixture
+def port(env):
+    env[1].requests.clear()
+    return env[0]
+
+
+@pytest.fixture
+def origin(env):
+    return env[1]
+
+
+def request(line: str, host: str | None = "localhost") -> bytes:
+    fields = "" if host is None else f"Host: {host}\r\n"
+    return f"{line}\r\n{fields}Connection: close\r\n\r\n".encode()
+
+
+def statuses(port: int, data: bytes) -> list:
+    return [r.status for r in exchange(port, data)]
 
 
 class TestProtocolParseRequest:
     """Section 4/5.1: Request-Line とヘッダーの最低限解析。"""
 
-    def test_parse_origin_form_get(self):
-        raw = b"GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        req = parse_request(raw, "127.0.0.1")
+    def test_parse_origin_form_get(self, port, origin):
+        assert fetch(port, "/index.html").body == b"INDEX"
+        assert fetch(port, "/p/index.html").status == 200
+        (received,) = origin.requests
+        assert (received.method, received.target) == ("GET", "/index.html")
 
-        assert req is not None
-        assert req.method == "GET"
-        assert req.path == "/index.html"
-        assert req.version == "HTTP/1.1"
-        assert req.headers["Host"] == "localhost"
+    def test_absolute_uri_is_accepted(self, port):
+        assert fetch(port, "http://localhost:8001/index.html").body == b"INDEX"
 
-    def test_parse_preserves_absolute_uri_for_router(self):
-        raw = (
-            b"GET http://localhost:8001/index.html HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        )
-        req = parse_request(raw, "127.0.0.1")
-
-        assert req is not None
-        assert req.path == "http://localhost:8001/index.html"
-
-    def test_invalid_request_line_returns_none(self):
-        raw = b"BROKEN\r\nHost: localhost\r\n\r\n"
-        assert parse_request(raw, "127.0.0.1") is None
+    def test_invalid_request_line_is_400(self, port):
+        assert statuses(port, request("BROKEN")) == [400]
 
 
 class TestWorkerVerifyRequest:
     """Section 14.23 と method 制約の検証。"""
 
-    @staticmethod
-    def _req(method="GET", version="HTTP/1.1", headers=None, path="/index.html"):
-        if headers is None:
-            headers = {"Host": "localhost"}
-        return HTTPRequest(
-            method=method,
-            path=path,
-            version=version,
-            remote_addr="127.0.0.1",
-            headers=headers,
-            body=b"",
-        )
+    def test_http11_requires_host_header(self, port):
+        assert statuses(port, request("GET /index.html HTTP/1.1", None)) == [400]
 
-    def test_http11_requires_host_header(self):
-        req = self._req(headers={})
-        with pytest.raises(HttpError) as exc:
-            vetify_request(req)
-        assert exc.value.status == 400
+    def test_get_head_options_are_allowed(self, port):
+        assert fetch(port, "/index.html").status == 200
+        assert fetch(port, "/index.html", method="HEAD").status == 200
+        assert fetch(port, "*", method="OPTIONS").status == 204
 
-    def test_get_head_options_are_allowed(self):
-        vetify_request(self._req(method="GET"))
-        vetify_request(self._req(method="HEAD"))
-        vetify_request(self._req(method="OPTIONS", path="*"))
-
-    def test_invalid_http_version_rejected(self):
-        with pytest.raises(HttpError) as exc:
-            vetify_request(self._req(version="HTTP/2.0"))
-        assert exc.value.status == 400
+    def test_invalid_http_version_rejected(self, port):
+        assert statuses(port, request("GET /index.html HTTP/2.0")) == [400]
 
 
 class TestProtocolResponse:
     """Section 4.4: Message body length とレスポンス形式。"""
 
-    def test_response_serialization_contains_status_headers_body(self):
-        resp = HTTPResponse(
-            status=200,
-            body=b"hello",
-            header={"Date": "Mon, 02 Mar 2026 00:00:00 GMT"},
-            content_type="text/plain; charset=utf-8",
-        )
-
-        raw = resp.to_bytes()
+    def test_response_serialization_contains_status_headers_body(self, port):
+        with connect(port) as sock:
+            sock.sendall(request("GET /hello.txt HTTP/1.1"))
+            raw = Reader(sock).rest()
 
         assert raw.startswith(b"HTTP/1.1 200")
         assert b"Content-Type: text/plain; charset=utf-8\r\n" in raw
         assert b"Content-Length: 5\r\n" in raw
         assert raw.endswith(b"\r\n\r\nhello")
 
-    def test_response_gzip_sets_content_encoding(self):
-        resp = HTTPResponse(status=200, body=b"abcdef" * 10)
-        resp.set_compress("gzip")
-        raw = resp.to_bytes()
+    def test_response_gzip_sets_content_encoding(self, port):
+        response = fetch(port, "/long.txt", {"Accept-Encoding": "gzip"})
 
-        assert b"Content-Encoding: gzip\r\n" in raw
+        assert response.header("content-encoding") == "gzip"
+        assert gzip.decompress(response.body) == TEXT
 
 
 class TestRouterHelpers:
     """RFC2616関連の URI/path 処理補助。"""
 
     @pytest.mark.parametrize(
-        ("raw_path", "expected"),
-        [("install.php", "/install.php"), ("", "/"), ("//wiki", "/wiki")],
+        ("path", "forwarded"),
+        [("/p/install.php", "/install.php"), ("/p", "/"), ("/p//wiki", "/wiki")],
     )
-    def test_proxy_path_always_has_leading_slash(self, raw_path, expected):
-        assert _sanitize_proxy_path(raw_path) == expected
+    def test_proxy_path_always_has_leading_slash(self, port, origin, path, forwarded):
+        assert fetch(port, path).status == 200
+        assert [r.target for r in origin.requests] == [forwarded]
 
-    def test_backend_header_expands_public_host(self):
-        request = HTTPRequest(
-            method="GET",
-            path="/",
-            version="HTTP/1.1",
-            remote_addr="203.0.113.10",
-            headers={"Host": "wiki.example.com"},
-            body=b"",
-        )
-        headers = {}
+    def test_backend_header_expands_public_host(self, port, origin):
+        fetch(port, "/h", {"Host": "wiki.example.com"})
+        (received,) = origin.requests
 
-        _apply_backend_headers(
-            headers,
-            HeadersConfig(
-                add={
-                    "Host": "$host",
-                    "X-Forwarded-Host": "$host",
-                    "X-Forwarded-For": "$remote_addr",
-                }
-            ),
-            request,
-        )
-
-        assert headers == {
-            "Host": "wiki.example.com",
-            "X-Forwarded-Host": "wiki.example.com",
-            "X-Forwarded-For": "203.0.113.10",
-        }
-
-    def test_normalize_request_path_origin_form(self):
-        assert normalize_request_path("/a/b/?q=1#frag") == "/a/b"
-        assert normalize_request_path("//index.html") == "/index.html"
-
-    def test_normalize_request_path_absolute_uri(self):
-        # RFC 2616 Section 5.1.2: absoluteURI 受理
-        assert (
-            normalize_request_path("http://localhost:8001/index.html?x=1")
-            == "/index.html"
-        )
-
-    def test_build_server_file_path_rejects_traversal(self, tmp_path: Path):
-        root = tmp_path / "web"
-        root.mkdir()
-
-        safe_path = build_server_file_path(str(root), "/index.html")
-        assert safe_path == str(root / "index.html")
-
-        with pytest.raises(PermissionError):
-            build_server_file_path(str(root), "/../../etc/passwd")
-
-    def test_get_content_type_and_encoding_priority(self):
-        ctype, is_binary = get_content_type("index.html")
-        assert "text/html" in ctype
-        assert is_binary is False
-
-        ctype, is_binary = get_content_type("image.jpg")
-        assert ctype == "image/jpeg"
-        assert is_binary is True
-
-        selected = get_preferred_encoding("br, gzip", ["gzip", "zstd"])
-        assert selected == "gzip"
+        assert received.all("host") == ["wiki.example.com"]
+        assert received.all("x-forwarded-host") == ["wiki.example.com"]
+        assert received.all("x-forwarded-for") == ["127.0.0.1"]
 
     @pytest.mark.parametrize(
-        ("name", "expected_type", "expected_binary"),
+        ("path", "body"),
         [
-            ("image.avif", "image/avif", True),
-            ("image.webp", "image/webp", True),
-            ("movie.webm", "video/webm", True),
-            ("movie.mp4", "video/mp4", True),
-            ("font.woff2", "font/woff2", True),
-            ("module.wasm", "application/wasm", True),
-            ("site.webmanifest", "application/manifest+json; charset=utf-8", False),
+            ("/a/b/?q=1#frag", b"AB"),
+            ("//index.html", b"INDEX"),
+            # RFC 2616 Section 5.1.2: absoluteURI 受理
+            ("http://localhost:8001/index.html?x=1", b"INDEX"),
         ],
     )
-    def test_get_content_type_extended_map(
-        self, name: str, expected_type: str, expected_binary: bool
-    ):
-        ctype, is_binary = get_content_type(name)
-        assert ctype == expected_type
-        assert is_binary is expected_binary
+    def test_request_path_is_normalized(self, port, path, body):
+        response = fetch(port, path)
+        assert (response.status, response.body) == (200, body)
 
-    def test_find_best_route_prefers_longer_prefix(self):
-        server = SimpleNamespace(
-            routes=[
-                SimpleNamespace(path="/"),
-                SimpleNamespace(path="/site1"),
-                SimpleNamespace(path="/site1/assets"),
-            ]
-        )
+    def test_traversal_is_rejected(self, port):
+        assert fetch(port, "/index.html").body == b"INDEX"
+        response = fetch(port, "/../../etc/passwd")
+        assert response.status == 400
+        assert b"root:" not in response.body
 
-        route = find_best_route(server, "/site1/assets/app.js")
-        assert route.path == "/site1/assets"
+    def test_content_type_and_encoding_priority(self, port):
+        response = fetch(port, "/index.html")
+        assert "text/html" in response.header("content-type")
 
-        route = find_best_route(server, "/unknown")
-        assert route.path == "/"
+        response = fetch(port, "/long.txt", {"Accept-Encoding": "br, gzip"})
+        assert response.header("content-encoding") == "gzip"
+
+    @pytest.mark.parametrize(("name", "content_type"), TYPES)
+    def test_content_type_extended_map(self, port, name, content_type):
+        response = fetch(port, f"/{name}")
+        assert response.header("content-type") == content_type
+        assert response.body == b"\x00\xff" + name.encode()
+
+    def test_longer_route_prefix_wins(self, port):
+        assert fetch(port, "/site1/assets/app.js").body == b"assets"
+        assert fetch(port, "/unknown").body == b"root"
 
 
 class TestRouteAccessControl:
     """Route security.deny_all に応じたアクセス制御を確認。"""
 
-    @staticmethod
-    def _request(path: str) -> HTTPRequest:
-        return HTTPRequest(
-            method="GET",
-            path=path,
-            version="HTTP/1.1",
-            remote_addr="127.0.0.1",
-            headers={"Host": "localhost"},
-            body=b"",
+    def test_static_route_blocks_non_allow_ip(self, port):
+        assert fetch(port, "/admin/index.html").status == 403
+
+    def test_proxy_route_blocks_non_allow_ip(self, port, origin):
+        assert fetch(port, "/v1/users").status == 403
+        assert origin.requests == []
+
+    def test_static_route_does_not_block_when_deny_all_false(self, port):
+        assert fetch(port, "/open/index.html").status == 200
+
+    def test_ip_allow_without_deny_all_is_a_config_error(self, tmp_path):
+        """制限したつもりのまま公開しないよう、設定の段階で断る。"""
+        result = check_config(
+            tmp_path,
+            'server "t" {\n port = 8080\n route "/" {\n type = "static"\n'
+            ' security { ip_allow = ["10.0.0.0/24"] }\n }\n}\n',
         )
+        assert result.returncode == 1
+        assert "without deny_all" in result.stdout + result.stderr
 
-    def test_static_route_blocks_non_allow_ip(self, tmp_path: Path):
-        route = SimpleNamespace(
-            path="/admin",
-            type="static",
-            methods=["GET"],
-            index=[],
-            security=SimpleNamespace(deny_all=True, ip_allow=["10.0.0.0/24"]),
-        )
-        server = SimpleNamespace(routes=[route], root=str(tmp_path))
 
-        response = asyncio.run(resolve_route(self._request("/admin/index.html"), server))
-        assert response.status == 403
+def check_config(directory, text: str) -> subprocess.CompletedProcess:
+    path = directory / "check.hcl"
+    path.write_text(text, encoding="utf-8")
+    command = [BINARY, "check", "--config", str(path)]
+    return subprocess.run(
+        command, capture_output=True, text=True, timeout=30, cwd=directory
+    )
 
-    def test_proxy_route_blocks_non_allow_ip(self, tmp_path: Path):
-        route = SimpleNamespace(
-            path="/v1",
-            type="proxy",
-            methods=["GET"],
-            security=SimpleNamespace(deny_all=True, ip_allow=["10.0.0.0/24"]),
-            backend=None,
-        )
-        server = SimpleNamespace(routes=[route], root=str(tmp_path))
 
-        response = asyncio.run(resolve_route(self._request("/v1/users"), server))
-        assert response.status == 403
-
-    def test_static_route_does_not_block_when_deny_all_false(self, tmp_path: Path):
-        (tmp_path / "index.html").write_text("ok", encoding="utf-8")
-        route = SimpleNamespace(
-            path="/",
-            type="static",
-            methods=["GET"],
-            index=["index.html"],
-            security=SimpleNamespace(deny_all=False, ip_allow=["10.0.0.0/24"]),
-        )
-        server = SimpleNamespace(routes=[route], root=str(tmp_path))
-
-        response = asyncio.run(resolve_route(self._request("/index.html"), server))
-        assert response.status == 200
+@pytest.fixture(scope="module")
+def headers_env(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("headers")
+    origin = Origin()
+    origin.handlers["/"] = origin.handlers["/panel"] = reply(
+        headers=("Server: MyHTTPServer/0.1", "X-Powered-By: legacy")
+    )
+    backend = f'backend {{ upstream = "http://127.0.0.1:{origin.port}" }}'
+    server_headers = """
+  headers {
+    add = {
+      "X-Frame-Options" = "DENY"
+      "X-App" = "server"
+      "X-Trace" = "on"
+    }
+    remove = ["Server", "X-Powered-By"]
+  }
+"""
+    routes = f"""
+  route "/" {{
+    type = "proxy"
+    {backend}
+    headers {{ add = {{ "X-App" = "root" }} }}
+  }}
+  route "/admin" {{
+    type = "proxy"
+    {backend}
+    headers {{
+      add = {{
+        "X-App" = "route"
+        "Cache-Control" = "no-store"
+      }}
+      remove = ["X-Trace"]
+    }}
+  }}
+"""
+    with started_server(directory, routes, server_extra=server_headers) as port:
+        yield port
+    origin.close()
 
 
 class TestConfiguredResponseHeaders:
-    def test_server_headers_add_and_remove(self):
-        response = HTTPResponse(
-            status=200,
-            body=b"ok",
-            header={"server": "MyHTTPServer/0.1", "X-Powered-By": "legacy"},
-        )
-        server = SimpleNamespace(
-            headers=HeadersConfig(
-                add={"X-Frame-Options": "DENY"},
-                remove=["Server", "X-Powered-By"],
-            ),
-            routes=[SimpleNamespace(path="/", headers=None)],
-        )
+    def test_server_headers_add_and_remove(self, headers_env):
+        response = fetch(headers_env, "/")
 
-        apply_response_headers_from_config(response, server, "/")
+        assert response.status == 200
+        assert response.header("server") is None
+        assert response.header("x-powered-by") is None
+        assert response.all("x-frame-options") == ["DENY"]
 
-        assert "server" not in response.headers
-        assert "X-Powered-By" not in response.headers
-        assert response.headers["X-Frame-Options"] == "DENY"
+    def test_route_headers_override_server_headers(self, headers_env):
+        response = fetch(headers_env, "/admin/panel")
 
-    def test_route_headers_override_server_headers(self):
-        response = HTTPResponse(status=200, body=b"ok")
-        server = SimpleNamespace(
-            headers=HeadersConfig(add={"X-App": "server", "X-Trace": "on"}),
-            routes=[
-                SimpleNamespace(path="/", headers=HeadersConfig(add={"X-App": "root"})),
-                SimpleNamespace(
-                    path="/admin",
-                    headers=HeadersConfig(
-                        add={"X-App": "route", "Cache-Control": "no-store"},
-                        remove=["X-Trace"],
-                    ),
-                ),
-            ],
-        )
-
-        apply_response_headers_from_config(response, server, "/admin/panel")
-
-        assert response.headers["X-App"] == "route"
-        assert response.headers["Cache-Control"] == "no-store"
-        assert "X-Trace" not in response.headers
+        assert response.all("x-app") == ["route"]
+        assert response.all("cache-control") == ["no-store"]
+        assert response.header("x-trace") is None
 
 
 class TestTlsMinVersion:
-    def test_supports_tls12_names(self):
-        assert _resolve_tls_min_version("TLS1.2") == ssl.TLSVersion.TLSv1_2
-        assert _resolve_tls_min_version("tlsv1.2") == ssl.TLSVersion.TLSv1_2
+    @pytest.mark.parametrize(
+        ("name", "accepts_tls12"),
+        [("TLS1.2", True), ("tlsv1.2", True), ("TLS1.3", False)],
+    )
+    def test_min_version_names(self, tmp_path, name, accepts_tls12):
+        cert, key = make_self_signed_cert(tmp_path)
+        tls = (
+            f'tls {{\n enabled = true\n cert = "{cert}"\n key = "{key}"\n'
+            f' min_version = "{name}"\n }}'
+        )
+        route = 'route "/" { type = "static" }'
+        with started_server(tmp_path, route, server_extra=tls) as port:
+            assert handshake(port, cert, ssl.TLSVersion.TLSv1_3) == "TLSv1.3"
+            if accepts_tls12:
+                assert handshake(port, cert, ssl.TLSVersion.TLSv1_2) == "TLSv1.2"
+            else:
+                with pytest.raises(ssl.SSLError):
+                    handshake(port, cert, ssl.TLSVersion.TLSv1_2)
 
-    def test_supports_tls13_when_runtime_has_it(self):
-        expected = getattr(ssl.TLSVersion, "TLSv1_3", ssl.TLSVersion.TLSv1_2)
-        assert _resolve_tls_min_version("TLS1.3") == expected
+    def test_invalid_value_is_a_config_error(self, tmp_path):
+        result = check_config(
+            tmp_path,
+            'server "t" {\n port = 8443\n tls { min_version = "TLS9.9" }\n}\n',
+        )
+        assert result.returncode == 1
+        assert "min_version" in result.stdout + result.stderr
 
-    def test_invalid_value_falls_back_to_tls12(self, caplog):
-        with caplog.at_level("WARNING"):
-            resolved = _resolve_tls_min_version("TLS9.9")
-        assert resolved == ssl.TLSVersion.TLSv1_2
-        assert "Unknown tls.min_version" in caplog.text
+
+def handshake(port: int, cert, maximum: ssl.TLSVersion) -> str:
+    context = ssl.create_default_context(cafile=str(cert))
+    context.maximum_version = maximum
+    with socket.create_connection(("127.0.0.1", port), 5) as raw:
+        with context.wrap_socket(raw, server_hostname="localhost") as sock:
+            return sock.version()

@@ -6,42 +6,30 @@ import socket
 import ssl
 import stat
 import subprocess
-import sys
-import time
 
 import pytest
 import requests
+from cryptography import x509
 
-from src.server.admin import (
-    AdminSocketBusy,
-    bind_admin_socket,
-    call,
-    render_prometheus,
-)
-from src.server.cli import main
-from src.server.stats import LATENCY_BUCKETS, latency_quantile
-from tests.harness import PROJECT_ROOT, free_port, run_server
+from tests.admin_client import call
+from tests.harness import BINARY, free_port, run_server
 
-WORKERS = 3
+THREADS = 3
 
 
-def wait_until(predicate, timeout=10.0, message="condition"):
-    deadline = time.monotonic() + timeout
-    while True:
-        result = predicate()
-        if result:
-            return result
-        assert time.monotonic() < deadline, f"timed out waiting for {message}"
-        time.sleep(0.05)
+def cli(*args, cwd=None):
+    return subprocess.run(
+        [BINARY, *args], capture_output=True, text=True, cwd=cwd, timeout=20
+    )
 
 
-def running_workers(sock):
-    workers = call(sock, "status")["workers"]
-    return [w for w in workers if w["state"] == "running"]
+def cli_ok(*args):
+    result = cli(*args)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 def get(port, path="/"):
-    # 接続を毎回作り直して、複数の worker に散らす
     return requests.get(
         f"http://127.0.0.1:{port}{path}", headers={"Connection": "close"}, timeout=5
     )
@@ -100,34 +88,6 @@ def parse_prometheus(text):
     return types, samples
 
 
-def test_render_prometheus_escapes_labels():
-    name = 'a"b\\c\nd'
-    data = {
-        "requests": {"h2": 3},
-        "latency_counts": [1] * (len(LATENCY_BUCKETS) + 1),
-        "latency_sum": 1.5,
-        "file_cache": {"hits": 2, "entries": 1},
-    }
-    stats = {"started_at": 1.0, "generation": 1, "workers": [], "servers": {name: data}}
-
-    text = render_prometheus(stats)
-
-    types, samples = parse_prometheus(text)
-    assert 'server="a\\"b\\\\c\\nd"' in text
-    assert types["myhttpserver_request_duration_seconds"] == "histogram"
-    assert types["myhttpserver_file_cache_entries"] == "gauge"
-    assert types["myhttpserver_file_cache_hits_total"] == "counter"
-
-
-def test_latency_quantile():
-    counts = [0] * (len(LATENCY_BUCKETS) + 1)
-    assert latency_quantile(counts, 0.5) is None
-    counts[1] = 10  # (0.001, 0.005]
-    assert latency_quantile(counts, 0.5) == pytest.approx(0.003)
-    counts[-1] = 990
-    assert latency_quantile(counts, 0.99) == float("inf")
-
-
 # ------------------------------------------------------------- 起動中サーバー
 
 
@@ -141,7 +101,7 @@ def live(tmp_path_factory):
     sock = str(directory / "run" / "admin.sock")
     config = f"""
 global {{
-  worker_processes = {WORKERS}
+  worker_processes = {THREADS}
   graceful_timeout = "3s"
   admin {{ socket = "{sock}" }}
   logging {{ log_dir = "{directory}/logs" }}
@@ -160,7 +120,6 @@ server "main" {{
 }}
 """
     with run_server(config, directory, port) as proc:
-        wait_until(lambda: len(running_workers(sock)) == WORKERS, message="workers")
         yield {
             "dir": directory,
             "port": port,
@@ -178,7 +137,7 @@ def test_socket_permissions(live):
     assert stat.S_IMODE(os.stat(os.path.dirname(live["socket"])).st_mode) == 0o700
 
 
-def test_stats_count_requests_across_workers(live):
+def test_stats_count_requests(live):
     sock = live["socket"]
     before = call(sock, "stats")["total"].get("requests", {}).get("http/1.1", 0)
 
@@ -189,30 +148,29 @@ def test_stats_count_requests_across_workers(live):
     assert stats["total"]["requests"]["http/1.1"] - before == 60
     assert sum(stats["total"]["latency_counts"]) == before + 60
     assert stats["servers"]["main"]["requests"] == stats["total"]["requests"]
-    per_worker = [sum(w.get("requests", {}).values()) for w in stats["workers"]]
-    assert sum(per_worker) == before + 60
-    assert sum(1 for count in per_worker if count) >= 2
-    assert {w["state"] for w in stats["workers"]} == {"running"}
+    # スレッド数を増やしても、項目は (server, 世代) ごとに 1 つ
+    (worker,) = stats["workers"]
+    assert worker["server"] == "main"
+    assert worker["generation"] == 1
+    assert worker["state"] == "running"
+    assert worker["pid"] == live["proc"].pid
 
 
-def test_cli_output_formats(live, capsys):
+def test_cli_output_formats(live):
     get(live["port"])
     args = ["--config", live["config"]]
 
-    assert main(["status", *args]) == 0
-    assert capsys.readouterr().out.count("state=running") == WORKERS
+    assert cli_ok("status", *args).count("state=running") == 1
 
-    assert main(["stats", *args]) == 0
-    table = capsys.readouterr().out
+    table = cli_ok("stats", *args)
     for label in ("uptime", "latency", "p99=", "file cache", "upstream errors"):
         assert label in table
 
-    assert main(["stats", "--prometheus", "--socket", live["socket"]]) == 0
-    types, _ = parse_prometheus(capsys.readouterr().out)
+    text = cli_ok("stats", "--prometheus", "--socket", live["socket"])
+    types, _ = parse_prometheus(text)
     assert types["myhttpserver_requests_total"] == "counter"
 
-    assert main(["cache", "stats", *args]) == 0
-    assert "file_cache" in capsys.readouterr().out
+    assert "file_cache" in cli_ok("cache", "stats", *args)
 
 
 def test_status_route_returns_aggregate(live):
@@ -220,34 +178,31 @@ def test_status_route_returns_aggregate(live):
         get(live["port"])
 
     body = get(live["port"], "/status").json()
-    assert len(body["workers"]) == WORKERS
+    assert len(body["workers"]) == 1
     assert body["total"]["requests"]["http/1.1"] >= 9
 
     text = get(live["port"], "/status?format=prometheus").text
     parse_prometheus(text)
 
 
-def test_cache_purge(live, capsys):
+def test_cache_purge(live):
     for _ in range(12):
         get(live["port"])
     args = ["--socket", live["socket"]]
 
-    assert main(["cache", "purge", "--all", *args]) == 0
-    removed = int(capsys.readouterr().out.split()[1])
+    removed = int(cli_ok("cache", "purge", "--all", *args).split()[1])
     assert removed >= 1
     assert call(live["socket"], "stats")["total"]["file_cache"]["entries"] == 0
 
-    assert main(["cache", "purge", "--prefix", "/", "--server", "main", *args]) == 0
-    with pytest.raises(SystemExit) as error:
-        main(["cache", "purge", "--all", "--server", "nope", *args])
-    assert error.value.code == 1
+    cli_ok("cache", "purge", "--prefix", "/", "--server", "main", *args)
+    unknown = cli("cache", "purge", "--all", "--server", "nope", *args)
+    assert unknown.returncode == 1
+    assert "unknown server: nope" in unknown.stderr
 
 
 @pytest.mark.parametrize("selector", [[], ["--all", "--url", "/a"]])
 def test_cache_purge_needs_exactly_one_selector(selector):
-    with pytest.raises(SystemExit) as error:
-        main(["cache", "purge", *selector])
-    assert error.value.code == 2
+    assert cli("cache", "purge", *selector).returncode == 2
 
 
 def test_bad_admin_clients_do_not_block(live):
@@ -280,14 +235,9 @@ def test_second_instance_is_refused(live):
         live["text"].replace(str(live["port"]), str(free_port())), encoding="utf-8"
     )
 
-    result = subprocess.run(
-        [sys.executable, str(PROJECT_ROOT / "src" / "main.py"), "--config", str(other)],
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
+    result = cli("--config", str(other))
 
-    assert result.returncode != 0
+    assert result.returncode == 1
     assert "already running" in result.stderr + result.stdout
     assert call(live["socket"], "ping") == "pong"
 
@@ -296,79 +246,80 @@ def test_second_instance_is_refused(live):
 
 
 def test_stale_socket_is_replaced_but_other_files_are_kept(tmp_path):
-    stale = str(tmp_path / "stale.sock")
+    path = tmp_path / "admin.sock"
+    port = free_port()
+    config = f"""
+global {{
+  admin {{ socket = "{path}" }}
+  logging {{ log_dir = "{tmp_path}/logs" }}
+}}
+server "main" {{
+  port = {port}
+  root = "{tmp_path}"
+  route "/" {{ type = "static" }}
+}}
+"""
     with socket.socket(socket.AF_UNIX) as old:
-        old.bind(stale)
-    bind_admin_socket(stale).close()
+        old.bind(str(path))
+    with run_server(config, tmp_path, port):
+        assert call(str(path), "ping") == "pong"
+    assert not path.exists()
 
-    regular = tmp_path / "file.sock"
-    regular.write_text("keep")
-    with pytest.raises(AdminSocketBusy):
-        bind_admin_socket(str(regular))
-    assert regular.read_text() == "keep"
+    path.write_text("keep")
+    result = cli("--config", str(tmp_path / "server.hcl"), cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "not a socket" in result.stderr + result.stdout
+    assert path.read_text() == "keep"
 
 
-def test_not_running_exits_2_without_heavy_imports(tmp_path):
-    code = (
-        "import sys\n"
-        "from src.server.cli import main\n"
-        f"rc = main(['status', '--socket', {str(tmp_path / 'no.sock')!r}])\n"
-        "heavy = {'httpx', 'aioquic', 'uvloop', 'h2'} & set(sys.modules)\n"
-        "assert not heavy, heavy\n"
-        "sys.exit(rc)\n"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        cwd=PROJECT_ROOT,
-        timeout=30,
-    )
+def test_not_running_exits_2(tmp_path):
+    result = cli("status", "--socket", str(tmp_path / "no.sock"))
+
     assert result.returncode == 2, result.stderr
     assert result.stderr.count("\n") == 1
     assert "not running" in result.stderr
 
 
-def test_init_output_passes_check(tmp_path, capsys):
+def test_init_output_passes_check(tmp_path):
     config = tmp_path / "new.hcl"
 
-    assert main(["init", str(config)]) == 0
-    assert main(["check", "--config", str(config)]) == 0
+    cli_ok("init", str(config))
+    cli_ok("check", "--config", str(config))
 
     config.write_text("# mine\n" + config.read_text(encoding="utf-8"))
-    assert main(["init", str(config)]) == 1
+    assert cli("init", str(config)).returncode == 1
     assert config.read_text().startswith("# mine")
-    assert main(["init", str(config), "--force"]) == 0
+    cli_ok("init", str(config), "--force")
     assert not config.read_text().startswith("# mine")
 
 
-def test_check_reports_errors(tmp_path, capsys):
+def test_check_reports_errors(tmp_path):
     broken = tmp_path / "broken.hcl"
     broken.write_text('server "x" {\n  port = \n', encoding="utf-8")
 
-    assert main(["check", "--config", str(broken)]) == 1
-    assert "error:" in capsys.readouterr().err
-    assert main(["check", "--config", str(tmp_path / "missing.hcl")]) == 1
+    result = cli("check", "--config", str(broken))
+    assert result.returncode == 1
+    assert "error:" in result.stderr
+    assert cli("check", "--config", str(tmp_path / "missing.hcl")).returncode == 1
 
 
-def test_cert(tmp_path, capsys):
+def test_cert(tmp_path):
     out = tmp_path / "certs"
     args = ["cert", "--out", str(out), "--domain", "example.test", "--domain", "::1"]
 
-    assert main(args) == 0
+    cli_ok(*args)
 
     assert stat.S_IMODE(os.stat(out / "server.key").st_mode) == 0o600
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(out / "server.crt", out / "server.key")
-    from cryptography import x509
-
     cert = x509.load_pem_x509_certificate((out / "server.crt").read_bytes())
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert san.get_values_for_type(x509.DNSName) == ["example.test"]
     assert [str(ip) for ip in san.get_values_for_type(x509.IPAddress)] == ["::1"]
 
     key = (out / "server.key").read_bytes()
-    assert main(args) == 1
+    assert cli(*args).returncode == 1
     assert (out / "server.key").read_bytes() == key
-    assert main([*args, "--force"]) == 0
+    cli_ok(*args, "--force")
     assert (out / "server.key").read_bytes() != key
