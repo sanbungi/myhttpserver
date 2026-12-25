@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write as _};
 use std::net::IpAddr;
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -54,6 +55,14 @@ impl RotatingFile {
             max_bytes,
             backups,
         })
+    }
+
+    /// 名前を変えられたファイルから、同じ名前の新しいファイルへ移る。
+    fn reopen(&mut self) {
+        match append(&self.path) {
+            Ok(file) => self.file = file,
+            Err(e) => log::warn!("cannot reopen the log {}: {e}", self.path.display()),
+        }
     }
 
     /// `lines` は改行で終わる行の並び。行の途中では世代を分けない。
@@ -132,6 +141,8 @@ fn log_path(config: &Logging, name: Option<&str>, kind: &str) -> PathBuf {
 struct State {
     level: LevelFilter,
     color: bool,
+    /// ファイルが標準エラーそのものなら、同じ行を 2 度書かない
+    console: bool,
     writer: SyncSender<Message>,
 }
 
@@ -140,6 +151,7 @@ enum Message {
         console: String,
         file: String,
     },
+    Reopen,
     /// それまでの行を書き終えたら、送り手を捨てる
     Flush(#[allow(dead_code)] SyncSender<()>),
 }
@@ -150,14 +162,17 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn write_messages(messages: &Receiver<Message>, mut file: RotatingFile) {
     for message in messages {
-        if let Message::Line {
-            console,
-            file: line,
-        } = message
-        {
-            // eprintln! は失敗すると panic するので使わない
-            let _ = io::stderr().lock().write_all(console.as_bytes());
-            let _ = file.write(line.as_bytes());
+        match message {
+            Message::Line {
+                console,
+                file: line,
+            } => {
+                // eprintln! は失敗すると panic するので使わない
+                let _ = io::stderr().lock().write_all(console.as_bytes());
+                let _ = file.write(line.as_bytes());
+            }
+            Message::Reopen => file.reopen(),
+            Message::Flush(_) => {}
         }
     }
 }
@@ -230,9 +245,10 @@ impl Log for Logger {
 
         let guard = lock(&STATE);
         let Some(state) = guard.as_ref() else { return };
-        let console = match state.color {
-            true => format!("{time} [{color}{name}\x1b[0m] {source} {message}\n"),
-            false => file.clone(),
+        let console = match (state.console, state.color) {
+            (false, _) => String::new(),
+            (true, true) => format!("{time} [{color}{name}\x1b[0m] {source} {message}\n"),
+            (true, false) => file.clone(),
         };
         let _ = state.writer.try_send(Message::Line { console, file });
     }
@@ -248,11 +264,30 @@ impl Log for Logger {
     }
 }
 
+fn is_stderr(file: &File) -> bool {
+    let stderr = io::stderr().as_fd().try_clone_to_owned();
+    let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
+    stderr
+        .is_ok_and(|stderr| matches!((id(&File::from(stderr)), id(file)), (Ok(a), Ok(b)) if a == b))
+}
+
+/// すべてのログファイルを開き直す。
+pub fn reopen() {
+    if let Some(state) = lock(&STATE).as_ref() {
+        let _ = state.writer.try_send(Message::Reopen);
+    }
+    for writer in lock(&WRITERS).iter().filter_map(|(_, w)| w.upgrade()) {
+        lock(&writer.0.pending).reopen = true;
+        writer.0.arrived.notify_one();
+    }
+}
+
 /// `log` クレートの出力先を設定する。2 回目以降は設定を置き換える。
 pub fn init(config: &Logging) -> io::Result<()> {
     fs::create_dir_all(&config.log_dir)?;
     let path = log_path(config, config.error_log_file.as_deref(), "error");
     let file = RotatingFile::open(path, config.max_bytes, config.backup_count)?;
+    let console = !is_stderr(&file.file);
     let env = std::env::var("LOG_LEVEL").ok().filter(|v| !v.is_empty());
     let level = parse_level(env.as_deref().unwrap_or(&config.level));
     let color =
@@ -265,6 +300,7 @@ pub fn init(config: &Logging) -> io::Result<()> {
     *lock(&STATE) = Some(State {
         level,
         color,
+        console,
         writer,
     });
     // 2 回目以降は登録済みで失敗するが、設定は上で差し替わっている
@@ -295,6 +331,7 @@ struct Pending {
     taken: u64,
     done: u64,
     urgent: bool,
+    reopen: bool,
     closed: bool,
 }
 
@@ -360,8 +397,8 @@ fn run(mut file: RotatingFile, queue: &Queue) {
     let mut batch = Vec::new();
     let mut failing = false;
     loop {
-        let idle = |p: &mut Pending| p.lines.is_empty() && !p.closed;
-        let small = |p: &mut Pending| p.lines.len() < BATCH && !p.urgent && !p.closed;
+        let idle = |p: &mut Pending| p.lines.is_empty() && !p.closed && !p.reopen;
+        let small = |p: &mut Pending| p.lines.len() < BATCH && !p.urgent && !p.closed && !p.reopen;
         let pending = queue
             .arrived
             .wait_while(lock(&queue.pending), idle)
@@ -373,6 +410,7 @@ fn run(mut file: RotatingFile, queue: &Queue) {
         std::mem::swap(&mut pending.lines, &mut batch);
         pending.taken += 1;
         pending.urgent = false;
+        let reopen = std::mem::take(&mut pending.reopen);
         (file.max_bytes, file.backups) = (pending.max_bytes, pending.backups);
         let (taken, closed) = (pending.taken, pending.closed);
         let dropped = std::mem::take(&mut pending.dropped);
@@ -386,6 +424,9 @@ fn run(mut file: RotatingFile, queue: &Queue) {
             log::warn!("cannot write the access log {}: {e}", file.path.display());
         }
         failing = result.is_err();
+        if reopen {
+            file.reopen();
+        }
         if dropped > 0 {
             log::warn!("access log is too slow: dropped {dropped} line(s)");
         }

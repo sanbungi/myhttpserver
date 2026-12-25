@@ -19,6 +19,7 @@ use crate::http::{
 use crate::pipeline::forbids_transform;
 use crate::site::Site;
 use crate::target::Target;
+use crate::vars::DocumentRoot;
 
 /// 小さなレンジを大量に並べて応答を膨らませる要求には、全体を返す
 const MAX_RANGES: usize = 32;
@@ -27,11 +28,12 @@ pub async fn serve(
     request: &Request,
     target: &Target,
     route: &config::Route,
+    root: &[u8],
     listings: Option<&Listings>,
     encoding: Option<Encoding>,
     site: &Site,
 ) -> Response {
-    let result = find(request, target, route, listings, encoding, site).await;
+    let result = find(request, target, route, root, listings, encoding, site).await;
     result.unwrap_or_else(|e| {
         let shown = request.shown_target();
         if e.kind() == io::ErrorKind::PermissionDenied {
@@ -47,12 +49,13 @@ async fn find(
     request: &Request,
     target: &Target,
     route: &config::Route,
+    root: &[u8],
     listings: Option<&Listings>,
     encoding: Option<Encoding>,
     site: &Site,
 ) -> io::Result<Response> {
     let not_found = || Ok(Response::new(404));
-    let Some(path) = locate(route, &site.server, target) else {
+    let Some(path) = locate(route, root, target) else {
         return not_found();
     };
     if !matches!(&request.method[..], b"GET" | b"HEAD") {
@@ -80,6 +83,11 @@ async fn find(
     if !fs::metadata(OsStr::from_bytes(&path)).is_ok_and(|m| m.is_dir()) {
         return not_found();
     }
+    let lacks_slash = !target.is_root() && !target.trailing_slash;
+    let add_slash = || Ok(Response::new(301).with("Location", target.with_slash()));
+    if lacks_slash && route.like_nginx {
+        return add_slash();
+    }
 
     let mut index = None;
     for name in index_names(route) {
@@ -92,17 +100,17 @@ async fn find(
     }
     // 相対リンクが壊れないよう末尾スラッシュ付きへ寄せる。
     // autoindex は一覧内のリンクが絶対パスなので、そのまま返す
-    if !target.is_root() && !target.trailing_slash && listings.is_none() {
+    if lacks_slash && listings.is_none() {
         if index.is_none() {
             return not_found();
         }
-        return Ok(Response::new(301).with("Location", target.with_slash()));
+        return add_slash();
     }
     if let Some(entry) = index {
         return serve(entry).await;
     }
     let Some(page) = listings.and_then(|l| l.page(target.decoded())) else {
-        return not_found();
+        return Ok(Response::new(if route.like_nginx { 403 } else { 404 }));
     };
     let response = |status| {
         let response = Response::new(status).with("Last-Modified", page.last_modified.clone());
@@ -133,17 +141,24 @@ fn index_names(route: &config::Route) -> impl Iterator<Item = &str> {
 
 // --- ファイルの置き場所 -------------------------------------------------------
 
-/// `$document_root`。決まっていなければ空。
-pub fn root_of<'a>(route: &'a config::Route, server: &'a config::Server) -> &'a str {
-    match &route.root {
+/// `$document_root`。
+pub fn root_of<'a>(route: &'a config::Route, server: &'a config::Server) -> DocumentRoot<'a> {
+    let root = match &route.root {
         Some(
             Root::Under(root)
             | Root::Alias {
                 directory: root, ..
             },
         ) => root,
+        Some(Root::Computed(root)) => return DocumentRoot::Computed(root),
         None => server.root.as_deref().unwrap_or_default(),
-    }
+    };
+    DocumentRoot::Fixed(root.as_bytes())
+}
+
+/// リクエストごとに決めたルートが、`..` で外に出たり、相対パスになったりしていないか。
+pub fn is_usable_root(root: &[u8]) -> bool {
+    root.starts_with(b"/") && !root.contains(&0) && !root.split(|&b| b == b'/').any(|p| p == b"..")
 }
 
 /// `$document_root` に置き換わる、パスの先頭の部分。
@@ -155,7 +170,9 @@ pub fn replaced_by_root(route: &config::Route) -> &str {
 }
 
 /// リクエストに対応するファイルのパス。末尾の "/" は付けない。
-pub fn locate(route: &config::Route, server: &config::Server, target: &Target) -> Option<Vec<u8>> {
+///
+/// root は `root_of` を評価したもの。
+pub fn locate(route: &config::Route, root: &[u8], target: &Target) -> Option<Vec<u8>> {
     let mut path;
     if let Some(Root::Alias {
         directory,
@@ -179,11 +196,11 @@ pub fn locate(route: &config::Route, server: &config::Server, target: &Target) -
             path.pop();
         }
     } else {
-        let root = root_of(route, server);
         if root.is_empty() {
             return None;
         }
-        let root = root.trim_end_matches('/').as_bytes();
+        let end = root.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+        let root = &root[..end];
         path = Vec::with_capacity(root.len() + target.decoded().len());
         path.extend_from_slice(root);
         if !target.is_root() {
@@ -198,7 +215,10 @@ pub fn locate(route: &config::Route, server: &config::Server, target: &Target) -
 
 /// autoindex で一覧にする (ディレクトリ, その URL)。
 pub fn listing_root(route: &config::Route, server: &config::Server) -> Option<(String, String)> {
-    let root = root_of(route, server);
+    let DocumentRoot::Fixed(root) = root_of(route, server) else {
+        return None;
+    };
+    let root = std::str::from_utf8(root).unwrap_or_default();
     if !route.autoindex || root.is_empty() {
         return None;
     }
@@ -216,15 +236,11 @@ pub fn listing_root(route: &config::Route, server: &config::Server) -> Option<(S
 }
 
 /// ディレクトリへのリクエストなら、そこにある index の target。
-pub fn find_index(
-    route: &config::Route,
-    server: &config::Server,
-    target: &Target,
-) -> Option<Target> {
+pub fn find_index(route: &config::Route, root: &[u8], target: &Target) -> Option<Target> {
     if !target.trailing_slash && !target.is_root() {
         return None;
     }
-    let directory = locate(route, server, target)?;
+    let directory = locate(route, root, target)?;
     let name = index_names(route).find(|name| {
         let path = [without_slash(&directory), b"/", name.as_bytes()].concat();
         fs::metadata(OsStr::from_bytes(&path)).is_ok_and(|m| m.is_file())
@@ -257,6 +273,11 @@ async fn serve_file(
 ) -> io::Result<Response> {
     let default = route.default_type.as_deref();
     let content_type = match (&route.types, entry.kind) {
+        // 文字コードを決めつけない。中身と違えば文字化けする
+        (None, Some(kind)) if route.like_nginx => {
+            let kind = kind.split(';').next().unwrap_or_default();
+            Bytes::from_static(kind.as_bytes())
+        }
         (None, Some(kind)) => Bytes::from_static(kind.as_bytes()),
         _ => content_type(route.types.as_deref(), &entry.path)
             .or(default)
@@ -498,14 +519,10 @@ pub fn is_source_name(name: &[u8], extensions: &[String]) -> bool {
 /// 拡張子から決まる Content-Type。types は nginx の設定にあるもの。
 pub fn content_type<'a>(types: Option<&'a Types>, path: &[u8]) -> Option<&'a str> {
     let extension = extension(path);
-    let known = known_type(&extension);
-    let Some(types) = types else {
-        return known;
-    };
-    let own = types.get(&extension)?;
-    // 同じ種類なら、charset の付いた方
-    let is_same = |known: &&str| known.split(';').next() == Some(own);
-    Some(known.filter(is_same).unwrap_or(own))
+    match types {
+        Some(types) => types.get(&extension).map(String::as_str),
+        None => known_type(&extension),
+    }
 }
 
 /// types が無いときの `content_type`。

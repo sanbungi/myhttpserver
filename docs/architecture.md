@@ -49,11 +49,13 @@ systemd などに任せる。
 | `config.rs` / `config_loader.rs` | 正規化済みの設定 / HCL2 と JSON の読み込み、`include`、スキーマ検証 |
 | `config_loader/proxy_hosts.rs` | `proxy_host` `redirect_host` `access_list` を、`server` と `route` に展開する |
 | `nginx.rs`, `nginx_import.rs` | nginx の設定の構文と `include` / 同じ `config.rs` の形への変換 |
+| `nginx_command.rs` | `nginx` という名前で起動されたときの引数、pid ファイル、ログの場所 |
 | `vars.rs`, `rules.rs` | `$変数`、正規表現、`map` / `rewrite` `return` `if` `try_files` の実行 |
 | `names.rs` | `Host` と SNI の名前から `server` を選ぶ |
 | `cli.rs`, `admin.rs`, `control.rs` | CLI、制御ソケットと Prometheus 形式、サーバーの操作の契約 |
 | `server.rs`, `site.rs` | 待ち受けと世代の管理 / 1 つの server の共有状態 |
 | `cores.rs` | 接続を処理するスレッド。それぞれが自分の epoll を持つ |
+| `privileges.rs` | root で起動したときに、リクエストを扱うスレッドの権限を下げる |
 | `limits.rs` | 接続の受け入れ判定。IP ごとの接続数、BAN リスト |
 | `http1.rs`, `request.rs`, `transport.rs` | HTTP/1.x の接続、厳格な構文解析、平文と TLS の違いの吸収 |
 | `http2.rs`, `http3.rs`, `multiplex.rs`, `qpack.rs` | HTTP/2 (h2 クレート)、HTTP/3 (quinn の上に自前)、その共通部分 |
@@ -110,6 +112,20 @@ systemd などに任せる。
 - 対応していない命令は、必ずエラーにする。読み飛ばすと、制限が黙って外れる。
   無視してよいのは `nginx_import.rs` の `IGNORED` にある、応答の内容もアクセス制御も変えないものだけ。
 - 期待する動作は `tests/advanced/test_nginx_config.py` の表に書く。nginx が入っていれば、本物の応答とも比べる。
+- 静的配信の細かい違いは `Route::like_nginx` で切り替える: `/` の無いディレクトリは必ず 301、一覧の無いディレクトリは
+  403、文字コードを勝手に付けない (中身と違うと文字化けする)。
+- `try_files` の候補がディレクトリを指すかは、設定に書かれた文字列の末尾だけで決める。展開した値の末尾で決めると、
+  `/docs/` に対する `$uri` までディレクトリ扱いになり、転送が終わらなくなる。
+- 変数の入った `root` (`Root::Computed`) は、リクエストごとに `is_usable_root` で確かめる。値にはクライアントの送った
+  文字が入りうる。応答キャッシュのキーにも足す。
+
+### 権限
+
+- Linux の権限はスレッドごと。`user` があれば、`Cores` と HTTP/3 のスレッドはすべて権限を下げ、下げられなければ
+  プロセスを終える。そこから作られるスレッドは引き継ぐ。
+- root のままなのは、`serve` を動かすメインスレッド、ログを書くスレッド、`Keeper` だけ。証明書の鍵、ポート、ログを開く
+  処理は `Keeper` で行い、リクエストに由来する処理は決して渡さない。
+- 起動時に作るものでも、クライアントに見せるもの (`autoindex` の一覧) は、下げた権限で読む。
 
 ### origin の取得
 

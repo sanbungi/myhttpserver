@@ -241,7 +241,7 @@ TLS の証明書は SNI で選ぶ。同じポートに TLS の有無を混ぜる
 | `allow_dotfiles` | bool | `false` | `.` で始まるファイルを配信する |
 | `root` | string | `server.root` | このルートのドキュメントルート |
 | `alias` | string | なし | ルートのパスの部分を、このディレクトリに置き換える。`root` とは併用できない |
-| `try_files` | list | なし | 順に探し、最初にあったファイルを使う。最後は必ず行き先: `"/path"` `"@名前"` `"=404"` |
+| `try_files` | list | なし | 順に探し、最初にあったファイルを使う。`"$uri/"` のように `/` で終わるものはディレクトリを探す。最後は必ず行き先: `"/path"` `"@名前"` `"=404"` |
 | `error_pages` | map | なし | ステータスごとの行き先。`{ "502 503" = "/error.html" }`、`"=200 /path"` でステータスを変える |
 | `internal` | bool | `false` | 外からは 404。`try_files` や `error_pages` からだけ使える |
 | `max_body_size` | size | `global.max_body_size` | リクエストボディの上限 |
@@ -566,9 +566,9 @@ nginx の設定とみなす。相対パスは、`nginx.conf` のあるディレ�
 
 | 分類 | 対応する命令 |
 | --- | --- |
-| 構造 | `include` `http` `events` `server` `location` (入れ子、`=` `^~` `~` `~*` `@`) `map` `upstream` `worker_processes` `worker_connections` |
-| 待ち受け | `listen` (`ssl` `http2` `quic` `default_server`、IPv6) `server_name` (ワイルドカード、正規表現) `ssl_certificate` `ssl_certificate_key` `ssl_protocols` `http2` `http3` `keepalive_timeout` |
-| ファイル | `root` `alias` `index` `autoindex` `try_files` `error_page` `types` `default_type` `expires` `add_header` `gzip` |
+| 構造 | `include` `http` `events` `server` `location` (入れ子、`=` `^~` `~` `~*` `@`) `map` `upstream` `user` `worker_processes` `worker_connections` |
+| 待ち受け | `listen` (`ssl` `http2` `quic` `default_server`、IPv6) `server_name` (ワイルドカード、正規表現) `ssl_certificate` `ssl_certificate_key` `ssl_protocols` `ssl_reject_handshake` `http2` `http3` `keepalive_timeout` |
+| ファイル | `root` (変数も可) `alias` `index` `autoindex` `try_files` `error_page` `types` `default_type` `charset` `charset_types` `expires` `add_header` `gzip` |
 | 書き換え | `return` `rewrite` `set` `break` `if` (中に書けるのは `return` `rewrite` `set` `break`) |
 | 制限 | `allow` `deny` `satisfy` `auth_basic` `auth_basic_user_file` `internal` `limit_except` (`deny all`) `limit_req` `limit_req_zone` `limit_req_status` `client_max_body_size` |
 | 中継 | `proxy_pass` `proxy_set_header` `proxy_hide_header` `proxy_redirect` `proxy_buffering` `proxy_intercept_errors` `proxy_next_upstream` とその `_tries` `_timeout`、`proxy_connect_timeout` `proxy_read_timeout` `proxy_ssl_verify` `proxy_ssl_name` `proxy_ssl_trusted_certificate` |
@@ -576,9 +576,30 @@ nginx の設定とみなす。相対パスは、`nginx.conf` のあるディレ�
 | キャッシュ | `proxy_cache` `proxy_cache_path` `_key` `_valid` `_bypass` `_use_stale` `_background_update` `_methods` `proxy_no_cache` `proxy_ignore_headers`。`fastcgi_` でも同じ |
 | FastCGI | `fastcgi_pass` `fastcgi_param` `fastcgi_index` `fastcgi_split_path_info` `fastcgi_keep_conn` `fastcgi_hide_header` とタイムアウト |
 
-主な未対応: `stream` `mail` `auth_request` `ssl_verify_client` `limit_conn` `set_real_ip_from` `geo` `split_clients`
+主な未対応: `stream` `mail` `auth_request` (`off` を除く) `ssl_verify_client` `limit_conn` `set_real_ip_from` `geo` `split_clients`
 `sub_filter` `grpc_pass` `uwsgi_pass`、`proxy_pass` の中の変数 (値の決まった `set` と末尾の `$request_uri` を除く)、
 `if` の中の `proxy_pass` や `add_header`。
+
+### nginx の実行ファイルと置き換える
+
+`nginx` という名前で起動すると、nginx と同じ引数で動く。起動スクリプトや Docker イメージの
+`/usr/sbin/nginx` を、このサーバーの実行ファイルで置き換えられる。
+
+- 引数: `-c` `-p` `-e` `-g` `-t` `-T` `-q` `-v` `-V` `-s stop|quit|reopen|reload`
+- `daemon off;` が無ければバックグラウンドで動く。`pid` `error_log` `access_log` の場所も使う。
+- アクセスログは全体で 1 つ。`http` の段の `access_log` を使い、`server` や `location` ごとの指定と
+  `log_format` は使わない (起動ログに出る)。
+- 合図: `SIGTERM` `SIGINT` `SIGQUIT` は処理中の応答を終えてから停止、`SIGHUP` は読み直し、`SIGUSR1` はログの開き直し。
+  これらは `nginx` 以外の名前で起動しても同じ。`SIGUSR2` での実行ファイルの入れ替えはできない。
+- 無修正のまま置き換えて動くことを確かめた Docker イメージ: `nginx` (Debian、Alpine)、`nginxinc/nginx-unprivileged`、
+  `trafex/php-nginx`、`linuxserver/nginx`、`nginxproxy/nginx-proxy`。
+
+Alpine や古いディストリビューションで動かすには、静的にリンクする。
+
+```bash
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --locked --target x86_64-unknown-linux-gnu
+```
 
 ### nginx と違うところ
 
@@ -586,10 +607,13 @@ nginx の設定とみなす。相対パスは、`nginx.conf` のあるディレ�
   `max_size` は使わない。`Set-Cookie`、`private`、`no-store` の付いた応答は、`proxy_ignore_headers` があっても保存しない。
 - Cookie の付いたリクエストへの応答は、origin が鮮度を明示したときだけ保存する。
 - `.well-known` 以外の、`.` で始まるファイルは配信しない。
-- インデックスも一覧も無いディレクトリは、403 ではなく 404。
-- `types` がどこにも無いときの `Content-Type` は、内蔵の表で決める。
-- `user` で権限を下げない。root で起動すると root のまま動くので、systemd の `User=` などで別の利用者として動かす
-  (80 番ポートには `AmbientCapabilities=CAP_NET_BIND_SERVICE`)。
+- `http` の外側が無いファイル (`server` だけのもの) に `types` が無いと、`Content-Type` は内蔵の表で決める。
+- 一覧 (`autoindex`) は起動時と読み直しのときに作る。`root` に変数があると使えない。
+- root で起動すると、リクエストを扱うスレッドを `user` の権限で動かす (書かなければ `nginx`、`www-data`、`nobody` の
+  うち、あるもの)。設定を読み直すスレッドだけは root のままで、メモリを共有しているため、**プロセスを分ける nginx
+  ほどの隔離にはならない**。隔離を強めたいときは、systemd の `User=` やコンテナの `--user` で、初めから別の利用者
+  として動かす (80 番ポートには `AmbientCapabilities=CAP_NET_BIND_SERVICE`)。`user` の変更には再起動が要る。
+- `user` は `/etc/passwd` と `/etc/group` で探す。HCL の設定には無い。
 - 古い TLS (1.1 以前) は使わない。`server` の証明書は 1 組だけ。
 - リクエストボディはディスクに書かず、メモリに置く。`client_max_body_size 0` は 1 GB とみなす。
 - `stub_status` の `Reading` と `Waiting` は常に 0。

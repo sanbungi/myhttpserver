@@ -12,15 +12,16 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::config::{
-    AccessRule, Action, AddHeader, Address, Auth, Backend, Balance, Cache, Condition, Config,
-    ErrorPage, Fallback, FastCgi, Flag, Global, HeaderRules, HostPattern, Http3, Matcher, Member,
-    PathMapping, Pool, RateLimit, Retry, Root, Route, Rule, Server, Sticky, Test, Tls, TryFiles,
-    Types, UpstreamTls,
+    AccessRule, Action, AddHeader, Address, Auth, Backend, Balance, Cache, Charset, Condition,
+    Config, ErrorPage, Fallback, FastCgi, Flag, Global, HeaderRules, HostPattern, Http3, Matcher,
+    Member, PathMapping, Pool, RateLimit, Retry, Root, Route, Rule, Server, Sticky, Test, Tls,
+    TryFiles, Types, UpstreamTls,
 };
 use crate::config_loader::{check_config, host_pattern, is_hostname, parse_address, parse_rate};
 use crate::http::{is_control, is_plain_name};
 use crate::net::Network;
 use crate::nginx::{self, Directive};
+use crate::privileges::{self, Identity};
 use crate::response_cache::ERROR_STATUSES;
 use crate::vars::{Map, Pattern, Template, Var};
 
@@ -30,10 +31,34 @@ const MAX_BODY_SIZE: u64 = 1024 * MB;
 /// 応答キャッシュはメモリに置くので、ディスクのつもりの大きさをそのまま使わない
 const MAX_CACHE_SIZE: u64 = 1024 * MB;
 const YEAR: Duration = Duration::from_secs(365 * 86400);
+/// `types` を書かないときの表
+const DEFAULT_TYPES: [(&str, &str); 3] = [
+    ("html", "text/html"),
+    ("gif", "image/gif"),
+    ("jpg", "image/jpeg"),
+];
+/// `charset_types` を書かないときの、charset を足す種類
+const CHARSET_TYPES: [&str; 6] = [
+    "text/html",
+    "text/xml",
+    "text/plain",
+    "text/vnd.wap.wml",
+    "application/javascript",
+    "application/rss+xml",
+];
 
 /// 設定ファイル全体。global の設定も使う。
 pub fn load(path: &Path) -> Result<Config, Vec<String>> {
-    let mut config = import(path, true)?;
+    load_directives(path, &nginx::read(path)?, &[])
+}
+
+/// `handled` は、呼び出し側が扱うので「効果がない」と知らせない命令。
+pub fn load_directives(
+    path: &Path,
+    directives: &[Directive],
+    handled: &[&str],
+) -> Result<Config, Vec<String>> {
+    let mut config = import(path, directives, true, handled)?;
     let errors = check_config(&mut config);
     if errors.is_empty() {
         Ok(config)
@@ -44,11 +69,15 @@ pub fn load(path: &Path) -> Result<Config, Vec<String>> {
 
 /// HCL の設定に加える一部分。
 pub fn load_part(path: &Path) -> Result<Config, Vec<String>> {
-    import(path, false)
+    import(path, &nginx::read(path)?, false, &[])
 }
 
-fn import(path: &Path, whole: bool) -> Result<Config, Vec<String>> {
-    let directives = nginx::read(path)?;
+fn import(
+    path: &Path,
+    directives: &[Directive],
+    whole: bool,
+    handled: &[&str],
+) -> Result<Config, Vec<String>> {
     let mut importer = Importer {
         directory: nginx::base_directory(path),
         config: Config {
@@ -66,9 +95,26 @@ fn import(path: &Path, whole: bool) -> Result<Config, Vec<String>> {
         building: Vec::new(),
         zones: HashMap::new(),
         caches: HashMap::new(),
+        types: None,
+        has_user: false,
     };
     importer.config.global.max_body_size = MB;
-    importer.run(&directives);
+    importer.run(directives);
+    if whole && !importer.has_user && privileges::is_root() {
+        // nginx では組み立てるときに決まる。配布されているものは、このどれか
+        let usual = ["nginx", "www-data", "nobody"].iter();
+        let found = usual
+            .filter_map(|name| Identity::find(name, None).ok())
+            .next();
+        if found.is_none() {
+            let note = format!("{}: requests are handled as root", path.display());
+            importer.config.notes.push(note);
+        }
+        importer.config.global.user = found;
+    }
+    importer
+        .ignored
+        .retain(|name| !handled.contains(&&name[..]));
     if importer.config.servers.is_empty() && whole && importer.errors.is_empty() {
         let message = format!("{}: no server block", path.display());
         importer.errors.push(message);
@@ -114,13 +160,13 @@ const IGNORED: &str = " user pid daemon master_process lock_file env load_module
     server_names_hash_bucket_size variables_hash_max_size variables_hash_bucket_size \
     map_hash_max_size map_hash_bucket_size proxy_headers_hash_max_size \
     proxy_headers_hash_bucket_size fastcgi_headers_hash_max_size \
-    uwsgi_temp_path scgi_temp_path client_body_buffer_size client_body_temp_path client_body_in_file_only \
+    uwsgi_temp_path scgi_temp_path uwsgi_cache_path scgi_cache_path client_body_buffer_size client_body_temp_path client_body_in_file_only \
     client_body_in_single_buffer client_header_buffer_size large_client_header_buffers \
     connection_pool_size request_pool_size reset_timedout_connection \
     lingering_close lingering_time lingering_timeout \
     keepalive_requests keepalive_time keepalive_disable \
     server_tokens port_in_redirect absolute_redirect server_name_in_redirect \
-    recursive_error_pages if_modified_since etag charset charset_types source_charset \
+    recursive_error_pages if_modified_since etag \
     open_file_cache open_file_cache_valid open_file_cache_min_uses open_file_cache_errors \
     gzip_types gzip_comp_level gzip_min_length gzip_buffers gzip_vary gzip_proxied \
     gzip_disable gzip_http_version gzip_static gzip_window gzip_hash \
@@ -164,6 +210,10 @@ struct Importer {
     zones: HashMap<String, (Option<Template>, f64)>,
     /// proxy_cache_path の inactive
     caches: HashMap<String, Duration>,
+    /// `types` を書かないときの表。http の中身だけのファイルでは、外に何が書いてあるか分からない
+    types: Option<Arc<Types>>,
+    /// `user` が書いてある
+    has_user: bool,
 }
 
 /// proxy と fastcgi に共通の設定。
@@ -218,16 +268,20 @@ struct Level {
     autoindex: bool,
     default_type: String,
     types: Option<Arc<Types>>,
+    charset: Option<String>,
+    source_charset: Option<String>,
+    charset_types: Vec<String>,
     gzip: bool,
     http2: bool,
     http3: bool,
     cert: Option<String>,
     key: Option<String>,
     tls13_only: bool,
+    reject_handshake: bool,
     max_body: u64,
     error_pages: Vec<ErrorPage>,
     add_headers: Vec<AddHeader>,
-    expires: Option<AddHeader>,
+    expires: Vec<AddHeader>,
     access: Vec<AccessRule>,
     realm: Option<String>,
     users_file: Option<String>,
@@ -257,16 +311,20 @@ impl Default for Level {
             autoindex: false,
             default_type: "text/plain".into(),
             types: None,
+            charset: None,
+            source_charset: None,
+            charset_types: CHARSET_TYPES.map(str::to_owned).to_vec(),
             gzip: false,
             http2: false,
             http3: true,
             cert: None,
             key: None,
             tls13_only: false,
+            reject_handshake: false,
             max_body: MB,
             error_pages: Vec::new(),
             add_headers: Vec::new(),
-            expires: None,
+            expires: Vec::new(),
             access: Vec::new(),
             realm: None,
             users_file: None,
@@ -337,6 +395,9 @@ impl Importer {
                 "http" if found => self.errors.push(d.error("\"http\" is duplicate")),
                 "http" => {
                     found = true;
+                    let types = DEFAULT_TYPES
+                        .map(|(extension, kind)| (extension.as_bytes().to_vec(), kind.to_owned()));
+                    self.types = Some(Arc::new(types.into_iter().collect()));
                     self.http(d.block.as_deref().unwrap_or_default());
                 }
                 "events" => {
@@ -361,15 +422,7 @@ impl Importer {
 
     fn main(&mut self, d: &Directive) {
         let result = match &d.name[..] {
-            // SAFETY: 引数も失敗もない
-            "user" if unsafe { libc::geteuid() } == 0 => {
-                let message = format!(
-                    "the server keeps running as root; it does not change to \"{}\"",
-                    d.arg(0)
-                );
-                self.note(d, &message);
-                Ok(())
-            }
+            "user" if privileges::is_root() => self.user(d),
             "worker_processes" => one(d).and_then(|text| {
                 self.config.global.worker_processes = match text {
                     "auto" => std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -388,6 +441,21 @@ impl Importer {
             _ => self.other(d),
         };
         self.check(result);
+    }
+
+    fn user(&mut self, d: &Directive) -> Outcome<()> {
+        let (user, group) = match &d.args[..] {
+            [user] => (user, None),
+            [user, group] => (user, Some(&group[..])),
+            _ => return Err(d.error("needs a user and optionally a group")),
+        };
+        let found = Identity::find(user, group).map_err(|e| d.error(e))?;
+        if found.is_root() {
+            self.note(d, "requests are handled as root");
+        }
+        self.has_user = true;
+        self.config.global.user = Some(found).filter(|user| !user.is_root());
+        Ok(())
     }
 
     /// 誤りを記録する。
@@ -453,7 +521,11 @@ impl Importer {
 
     fn var(&mut self, d: &Directive, name: &str) -> Outcome<Var> {
         if self.maps.contains_key(name) {
-            return self.map(name).map(Var::Map);
+            let map = self.map(name)?;
+            return Ok(match self.names.contains(name) {
+                true => Var::NamedOrMap(name.to_owned(), map),
+                false => Var::Map(map),
+            });
         }
         if self.names.contains(name) {
             return Ok(Var::Named(name.to_owned()));
@@ -571,7 +643,11 @@ impl Importer {
             };
             self.check(result);
         }
-        let (level, rest) = self.level(&Level::default(), block);
+        let outer = Level {
+            types: self.types.clone(),
+            ..Level::default()
+        };
+        let (level, rest) = self.level(&outer, block);
         let mut servers = Vec::new();
         for d in rest {
             let result = match &d.name[..] {
@@ -651,7 +727,7 @@ impl Importer {
 
     fn pool(&mut self, d: &Directive) -> Outcome<()> {
         let name = one(d)?.to_owned();
-        if !is_hostname(&name) {
+        if !is_pool_name(&name) {
             return Err(d.error("invalid upstream name"));
         }
         let mut pool = Pool {
@@ -768,7 +844,16 @@ impl Importer {
             "root" => {
                 let root = self.substitute(one(d)?);
                 if root.contains('$') {
-                    return Err(d.error("variables in \"root\" are not supported"));
+                    let root = match root.starts_with('$') {
+                        true => root,
+                        false => self.path(&root),
+                    };
+                    let root = self.template(d, &root)?;
+                    if uses_root(&root) {
+                        return Err(d.error("\"root\" refers to itself"));
+                    }
+                    level.root = Some(Root::Computed(root));
+                    return Ok(true);
                 }
                 let root = self.path(&root);
                 if !Path::new(&root).is_dir() {
@@ -794,6 +879,24 @@ impl Importer {
                     let extensions = d.args.iter().map(|e| e.to_ascii_lowercase().into_bytes());
                     types.extend(extensions.map(|extension| (extension, kind.clone())));
                 }
+            }
+            "charset" | "source_charset" => {
+                let name = Some(self.header_text(d, one(d)?)?).filter(|name| name != "off");
+                match &d.name[..] {
+                    "charset" => level.charset = name,
+                    _ => level.source_charset = name,
+                }
+                // 変換しないまま、変換後の名前を付けると文字化けする
+                if let (Some(to), Some(from)) = (&level.charset, &level.source_charset)
+                    && !to.eq_ignore_ascii_case(from)
+                {
+                    return Err(d.error("converting between character sets is not supported"));
+                }
+            }
+            "charset_types" => {
+                level.charset_types = d.args.clone();
+                // nginx でも、書かなくても入る
+                level.charset_types.push("text/html".into());
             }
             "gzip" => level.gzip = flag(d)?,
             "http2" => level.http2 = flag(d)?,
@@ -822,6 +925,9 @@ impl Importer {
                     self.note(d, "only the first certificate of a server is used");
                 }
             }
+            "ssl_reject_handshake" => level.reject_handshake = flag(d)?,
+            // 確かめないという指定だけを受け入れる
+            "auth_request" if one(d)? == "off" => {}
             "ssl_protocols" => {
                 let has = |name: &str| d.args.iter().any(|a| a == name);
                 if !has("TLSv1.2") && !has("TLSv1.3") {
@@ -871,12 +977,19 @@ impl Importer {
                 });
             }
             "expires" => {
-                level.expires = expires(d)?.map(|value| AddHeader {
-                    name: "Cache-Control".into(),
-                    value: Template::text(value),
+                let header = |name: &'static str, value| AddHeader {
+                    name: name.into(),
+                    value,
                     always: false,
                     replace: true,
-                });
+                };
+                level.expires = match expires(d)? {
+                    Some((date, control)) => vec![
+                        header("Expires", date),
+                        header("Cache-Control", Template::text(control)),
+                    ],
+                    None => Vec::new(),
+                };
             }
             "allow" | "deny" => {
                 if level.first("access") {
@@ -1253,6 +1366,7 @@ impl Importer {
             ..Route::default()
         };
         self.finish(&level, &mut base);
+        self.check(listable(d, &level));
         let is_root = |r: &Route| r.matcher == Matcher::Prefix && r.path == "/";
         if !routes.iter().any(is_root) {
             routes.push(Route {
@@ -1304,9 +1418,16 @@ impl Importer {
             }
             let tls = match (listen.ssl, &level.cert, &level.key) {
                 (false, ..) => None,
+                (true, ..) if level.reject_handshake => Some(Tls {
+                    cert: String::new(),
+                    key: String::new(),
+                    reject: true,
+                    tls13_only: level.tls13_only,
+                }),
                 (true, Some(cert), Some(key)) => Some(Tls {
                     cert: cert.clone(),
                     key: key.clone(),
+                    reject: false,
                     tls13_only: level.tls13_only,
                 }),
                 _ => {
@@ -1353,6 +1474,11 @@ impl Importer {
         route.cache_control = Bytes::new();
         route.default_type = Some(level.default_type.clone());
         route.types = level.types.clone();
+        route.charset = level.charset.clone().map(|name| Charset {
+            name,
+            types: level.charset_types.clone(),
+        });
+        route.like_nginx = true;
         route.error_pages = level.error_pages.clone();
         route.max_body_size = Some(level.max_body);
         route.access = level.access.clone();
@@ -1413,6 +1539,7 @@ impl Importer {
             level.root = self.check(result);
         }
         self.finish(&level, &mut route);
+        self.check(listable(d, &level));
         let mut nested = Vec::new();
         for d in rest {
             let result = match &d.name[..] {
@@ -1498,7 +1625,7 @@ impl Importer {
                 };
                 let name = name
                     .strip_prefix('$')
-                    .filter(|name| !self.maps.contains_key(*name) && Var::builtin(name).is_none())
+                    .filter(|name| Var::builtin(name).is_none())
                     .ok_or_else(|| d.error(format!("\"{name}\" cannot be changed")))?;
                 Ok(Rule::Set(name.to_owned(), self.template(d, value)?))
             }
@@ -1867,6 +1994,10 @@ impl Importer {
         }
         route.headers.remove = origin.hidden.clone();
         route.cache = self.cache(d, origin)?;
+        // 同じパスでも、ルートが違えば別のスクリプト
+        if let (Some(cache), Some(Root::Computed(root))) = (&mut route.cache, &level.root) {
+            cache.key.push(root.clone());
+        }
         route.action = Action::FastCgi(fastcgi);
         Ok(())
     }
@@ -1962,6 +2093,16 @@ fn one(d: &Directive) -> Outcome<&str> {
 /// "key=value" の value。
 fn option<'a>(d: &'a Directive, key: &str) -> Option<&'a str> {
     d.args.iter().find_map(|arg| arg.strip_prefix(key))
+}
+
+/// 一覧は起動時に作るので、場所が決まっていないと作れない。
+fn listable(d: &Directive, level: &Level) -> Outcome<()> {
+    match (level.autoindex, &level.root) {
+        (true, Some(Root::Computed(_))) => {
+            Err(d.error("\"autoindex\" does not work with variables in \"root\""))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn flag(d: &Directive) -> Outcome<bool> {
@@ -2063,22 +2204,50 @@ fn address(d: &Directive, text: &str, port: u16) -> Outcome<Address> {
     }
 }
 
-/// Cache-Control の値。
-fn expires(d: &Directive) -> Outcome<Option<String>> {
+/// Expires と Cache-Control の値。
+fn expires(d: &Directive) -> Outcome<Option<(Template, String)>> {
     let text = one(d)?;
+    let fixed = |date: &str, control: &str| Some((Template::text(date), control.to_owned()));
+    let after = |seconds: u64| {
+        let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+        move |sign: i64| Template::var(Var::DateAfter(sign * seconds))
+    };
     Ok(match text {
         "off" => None,
-        "epoch" => Some("no-cache".into()),
-        "max" => Some("max-age=315360000".into()),
+        "epoch" => fixed("Thu, 01 Jan 1970 00:00:01 GMT", "no-cache"),
+        "max" => fixed("Thu, 31 Dec 2037 23:55:55 GMT", "max-age=315360000"),
         _ if text.starts_with('-') => {
-            time(d, &text[1..])?;
-            Some("no-cache".into())
+            let age = time(d, &text[1..])?.as_secs();
+            Some((after(age)(-1), "no-cache".into()))
         }
         _ => {
-            let age = time(d, text.trim_start_matches('+'))?;
-            Some(format!("max-age={}", age.as_secs()))
+            let age = time(d, text.trim_start_matches('+'))?.as_secs();
+            Some((after(age)(1), format!("max-age={age}")))
         }
     })
+}
+
+/// 値を求めるのに、ドキュメントルートが要るか。
+fn uses_root(template: &Template) -> bool {
+    let in_map = |map: &Map| {
+        let values = map.exact.iter().map(|(_, value)| value);
+        let values = values.chain(map.patterns.iter().map(|(_, value)| value));
+        let mut all = values.chain([&map.source, &map.default]);
+        all.any(uses_root)
+    };
+    template.vars().any(|var| match var {
+        Var::DocumentRoot | Var::RequestFilename => true,
+        Var::Map(map) | Var::NamedOrMap(_, map) => in_map(map),
+        _ => false,
+    })
+}
+
+/// upstream の名前。設定の中で呼び合うだけなので、ホスト名でなくてよい。
+fn is_pool_name(name: &str) -> bool {
+    let odd = "/:[]{}@?#$%\\\"'`;";
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_graphic())
+        && !name.contains(|c| odd.contains(c))
 }
 
 fn listen(d: &Directive) -> Outcome<Vec<Listen>> {

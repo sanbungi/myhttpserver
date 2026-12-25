@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -283,6 +284,10 @@ pub enum Var {
     Group(usize),
     Named(String),
     Map(Arc<Map>),
+    /// `set` などが値を決めていればそれ。なければ map の値
+    NamedOrMap(String, Arc<Map>),
+    /// 今からこの秒数だけ後の、HTTP の日付
+    DateAfter(i64),
 }
 
 impl Var {
@@ -343,13 +348,21 @@ enum Part {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Template(Vec<Part>);
 
+/// `$document_root` の決まり方。末尾の "/" はあってもよい。
+#[derive(Clone, Copy)]
+pub enum DocumentRoot<'a> {
+    /// 決まっていなければ空
+    Fixed(&'a [u8]),
+    /// リクエストごとに決まる。自分自身を参照してはならない
+    Computed(&'a Template),
+}
+
 /// 変数の値を求める材料。
 pub struct Scope<'a> {
     pub request: &'a Request,
     pub target: &'a Target,
     pub server: &'a Server,
-    /// 末尾の "/" はあってもよい
-    pub root: &'a [u8],
+    pub root: DocumentRoot<'a>,
     /// root に置き換わる、パスの先頭の部分 (nginx の alias)
     pub replaced: &'a [u8],
     /// upstream の (Host ヘッダーに書く名前, ポート)
@@ -455,6 +468,11 @@ impl Template {
         }
     }
 
+    /// 最後が、変数の値ではなく文字の "/" か。
+    pub fn ends_with_slash(&self) -> bool {
+        matches!(self.0.last(), Some(Part::Text(text)) if text.ends_with('/'))
+    }
+
     /// このサーバーの外を指す URL。
     pub fn is_absolute_url(&self) -> bool {
         let prefix = self.literal_prefix();
@@ -516,7 +534,9 @@ impl Template {
                     let value = scope.value(var);
                     let decoded = match var {
                         Var::Uri | Var::ScriptName | Var::PathInfo | Var::Group(_) => true,
-                        Var::Named(name) => scope.named(name).is_some_and(|n| n.decoded),
+                        Var::Named(name) | Var::NamedOrMap(name, _) => {
+                            scope.named(name).is_some_and(|n| n.decoded)
+                        }
                         _ => false,
                     };
                     match (url, decoded) {
@@ -547,11 +567,18 @@ impl<'a> Scope<'a> {
             request,
             target,
             server,
-            root: server.root.as_deref().unwrap_or_default().as_bytes(),
+            root: DocumentRoot::Fixed(server.root.as_deref().unwrap_or_default().as_bytes()),
             replaced: b"",
             proxy: ("", 0),
             script: (b"", b""),
             cache_status: None,
+        }
+    }
+
+    pub fn root(&self) -> Cow<'a, [u8]> {
+        match self.root {
+            DocumentRoot::Fixed(root) => Cow::Borrowed(root),
+            DocumentRoot::Computed(template) => Cow::Owned(template.eval(self)),
         }
     }
 
@@ -610,13 +637,17 @@ impl<'a> Scope<'a> {
                 Some(address) => return Cow::Owned(address.to_string().into_bytes()),
                 None => server.host.as_bytes(),
             },
-            Var::DocumentRoot => self.root.strip_suffix(b"/").unwrap_or(self.root),
+            Var::DocumentRoot => {
+                let root = self.root();
+                return Cow::Owned(root.strip_suffix(b"/").unwrap_or(&root).to_vec());
+            }
             Var::RequestFilename => {
                 let uri = target.uri();
                 let rest = uri.strip_prefix(self.replaced).unwrap_or(&uri);
+                let root = &self.root()[..];
                 let root = match self.replaced {
-                    b"" => self.root.strip_suffix(b"/").unwrap_or(self.root),
-                    _ => self.root,
+                    b"" => root.strip_suffix(b"/").unwrap_or(root),
+                    _ => root,
                 };
                 return Cow::Owned([root, rest].concat());
             }
@@ -647,6 +678,20 @@ impl<'a> Scope<'a> {
             }
             Var::Named(name) => self.named(name).map_or(b"", |n| &n.value),
             Var::Map(map) => return Cow::Owned(self.look_up(map)),
+            Var::NamedOrMap(name, map) => match self.named(name) {
+                Some(named) => &named.value,
+                None => return Cow::Owned(self.look_up(map)),
+            },
+            Var::DateAfter(seconds) => {
+                let (now, distance) = (SystemTime::now(), seconds.unsigned_abs());
+                let distance = Duration::from_secs(distance);
+                let date = match *seconds < 0 {
+                    true => now.checked_sub(distance),
+                    false => now.checked_add(distance),
+                };
+                let date = httpdate::fmt_http_date(date.unwrap_or(now));
+                return Cow::Owned(date.into_bytes());
+            }
         })
     }
 
@@ -724,7 +769,7 @@ mod tests {
         target.variables = Some(Arc::new(variables));
         let server = Server::default();
         let scope = Scope {
-            root: b"/srv/",
+            root: DocumentRoot::Fixed(b"/srv/"),
             proxy: ("up", 80),
             ..Scope::new(&request, &target, &server)
         };

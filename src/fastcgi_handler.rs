@@ -19,7 +19,7 @@ use crate::http::{
 };
 use crate::static_files::{is_source_name, replaced_by_root, root_of};
 use crate::target::{Target, strip_authority};
-use crate::vars::Scope;
+use crate::vars::{DocumentRoot, Scope};
 
 const BUFFER_LIMIT: u64 = 1024 * 1024;
 const MAX_HEADER_BLOCK: usize = 64 * 1024;
@@ -60,6 +60,7 @@ const CANONICAL_NAMES: [&str; 13] = [
     "X-Frame-Options",
 ];
 
+#[derive(Clone)]
 pub struct FastCgiRoute {
     config: config::FastCgi,
     /// このホストの server.root
@@ -98,7 +99,11 @@ impl FastCgiRoute {
         let config::Action::FastCgi(config) = &route.action else {
             panic!("not a fastcgi route: {}", route.path);
         };
-        let root = root_of(route, server).to_owned();
+        // リクエストごとに決まるものは `at` で置き換える
+        let root = match root_of(route, server) {
+            DocumentRoot::Fixed(root) => String::from_utf8_lossy(root).into_owned(),
+            DocumentRoot::Computed(_) => String::new(),
+        };
         let root = Some(root).filter(|root| !root.is_empty());
         let mut document_root = match (&config.root, &root) {
             (Some(remote), _) if !remote.is_empty() => remote.clone().into_bytes(),
@@ -127,11 +132,34 @@ impl FastCgiRoute {
         }
     }
 
+    /// ドキュメントルートを root にしたもの。
+    fn at(&self, root: &[u8]) -> Self {
+        let mut document_root = match &self.config.root {
+            Some(remote) if !remote.is_empty() => self.document_root.clone(),
+            _ => root.to_vec(),
+        };
+        while document_root.last() == Some(&b'/') {
+            document_root.pop();
+        }
+        Self {
+            root: String::from_utf8(root.to_vec()).ok(),
+            document_root,
+            ..self.clone()
+        }
+    }
+
     pub fn intercepts_errors(&self) -> bool {
         self.config.intercept_errors
     }
 
     pub async fn serve(&self, request: &Request, scope: &Scope<'_>) -> Outcome {
+        match scope.root {
+            DocumentRoot::Fixed(_) => self.serve_script(request, scope).await,
+            DocumentRoot::Computed(_) => self.at(&scope.root()).serve_script(request, scope).await,
+        }
+    }
+
+    async fn serve_script(&self, request: &Request, scope: &Scope<'_>) -> Outcome {
         let target = scope.target;
         let local = |status| Outcome::Local(Response::new(status));
         if self.config.check_script && self.root.is_none() {
@@ -410,7 +438,7 @@ impl FastCgiRoute {
         }
 
         let scope = Scope {
-            root: document_root,
+            root: DocumentRoot::Fixed(document_root),
             script: (name, path_info),
             ..*scope
         };

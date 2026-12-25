@@ -24,20 +24,26 @@ pub fn provider() -> Arc<CryptoProvider> {
     PROVIDER.clone()
 }
 
+/// 接続に示す証明書。None ならハンドシェイクを断る。
+pub type Certificate = Option<Arc<CertifiedKey>>;
+
 /// 証明書と鍵を読み、対になることを確かめる。Err は利用者に見せる理由。
-pub fn certificate(tls: &Tls) -> Result<Arc<CertifiedKey>, String> {
+pub fn certificate(tls: &Tls) -> Result<Certificate, String> {
+    if tls.reject {
+        return Ok(None);
+    }
     let certs: Vec<_> = CertificateDer::pem_file_iter(&tls.cert)
         .and_then(Iterator::collect)
         .map_err(|e| format!("cannot load certificate: {e}"))?;
     let key = PrivateKeyDer::from_pem_file(&tls.key)
         .map_err(|e| format!("cannot load private key: {e}"))?;
     CertifiedKey::from_der(certs, key, &provider())
-        .map(Arc::new)
+        .map(|key| Some(Arc::new(key)))
         .map_err(|e| format!("cannot use certificate and key: {e}"))
 }
 
 /// SNI で証明書を選ぶ。
-pub struct Certificates(pub Names<Arc<CertifiedKey>>);
+pub struct Certificates(pub Names<Certificate>);
 
 impl std::fmt::Debug for Certificates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,7 +54,7 @@ impl std::fmt::Debug for Certificates {
 impl ResolvesServerCert for Certificates {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name().unwrap_or_default();
-        Some(self.0.find(name.as_bytes()).clone())
+        self.0.find(name.as_bytes()).clone()
     }
 }
 

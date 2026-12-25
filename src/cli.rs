@@ -16,6 +16,7 @@ use crate::admin::{self, CallError};
 use crate::config::{Admin, Config, Route, Server};
 use crate::config_loader::{self, ConfigError};
 use crate::logging::one_line;
+use crate::nginx_command;
 use crate::server::{self, Dump, ServeOptions};
 use crate::stats::LATENCY_BUCKETS;
 
@@ -248,7 +249,11 @@ fn parse(args: Vec<OsString>) -> Result<Command, clap::Error> {
 }
 
 pub fn main(args: impl Iterator<Item = OsString>) -> ExitCode {
-    let command = match parse(args.collect()) {
+    let args: Vec<_> = args.collect();
+    if nginx_command::is_nginx(&args) {
+        return ExitCode::from(nginx_command::main(&args));
+    }
+    let command = match parse(args) {
         Ok(command) => command,
         Err(e) => {
             let _ = e.print();
@@ -403,6 +408,7 @@ fn serve_options(args: ServeArgs) -> ServeOptions {
         debug_ip_table: args.debug_ip_table,
         // 互換モードは設定ファイルを分けずに複数起動する
         admin_optional: port.is_some(),
+        started: None,
     }
 }
 

@@ -3090,6 +3090,7 @@ fn build_global(v: &Value) -> Global {
     let dr = ResponseCache::default();
     let da = Admin::default();
     Global {
+        user: None,
         worker_processes: v.number("worker_processes", d.worker_processes),
         max_connections: v.number("max_connections", d.max_connections),
         max_connections_per_ip: v.number("max_connections_per_ip", d.max_connections_per_ip),
@@ -3189,6 +3190,7 @@ fn build_server(name: &str, v: &Value) -> Server {
         .get("tls")
         .filter(|tls| tls.flag("enabled", false))
         .map(|tls| Tls {
+            reject: false,
             cert: tls.text("cert").unwrap_or_default(),
             key: tls.text("key").unwrap_or_default(),
             tls13_only: tls.text("min_version").is_some_and(|m| m.ends_with("1.3")),
@@ -3310,6 +3312,8 @@ fn build_route(label: &str, v: &Value) -> Route {
         autoindex: v.flag("autoindex", false),
         default_type: None,
         types: None,
+        charset: None,
+        like_nginx: false,
         methods_strict: false,
         cache_control: v.text("cache_control").map_or(d.cache_control, Bytes::from),
         allow_dotfiles: v.flag("allow_dotfiles", false),
@@ -3558,7 +3562,7 @@ pub fn check_files(config: &Config) -> Vec<String> {
                 repr_str(root)
             ));
         }
-        if let Some(tls) = &server.tls {
+        if let Some(tls) = server.tls.as_ref().filter(|tls| !tls.reject) {
             let before = problems.len();
             for (key, path) in [("cert", &tls.cert), ("key", &tls.key)] {
                 if let Some(reason) = unreadable(path) {

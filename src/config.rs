@@ -9,6 +9,7 @@ use bytes::Bytes;
 
 use crate::compress::Encoding;
 use crate::net::Network;
+use crate::privileges::Identity;
 use crate::vars::{Pattern, Template};
 
 const KB: u64 = 1024;
@@ -25,6 +26,8 @@ pub struct Config {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Global {
+    /// リクエストを扱うスレッドの権限。None なら起動したときのまま
+    pub user: Option<Identity>,
     /// リクエストを処理するスレッド数
     pub worker_processes: usize,
     /// server ごとの同時接続数
@@ -46,6 +49,7 @@ pub struct Global {
 impl Default for Global {
     fn default() -> Self {
         Self {
+            user: None,
             worker_processes: 1,
             max_connections: 1024,
             max_connections_per_ip: 20,
@@ -230,6 +234,8 @@ impl Default for Server {
 pub struct Tls {
     pub cert: String,
     pub key: String,
+    /// 証明書を示さず、ハンドシェイクを断る。cert と key は使わない
+    pub reject: bool,
     /// false なら TLS 1.2 から
     pub tls13_only: bool,
 }
@@ -305,6 +311,11 @@ pub struct Route {
     pub default_type: Option<String>,
     /// 拡張子ごとの Content-Type。None なら内蔵の表
     pub types: Option<Arc<Types>>,
+    /// 文字コードの書かれていない Content-Type に足す
+    pub charset: Option<Charset>,
+    /// 静的配信の細かい働きを nginx に合わせる。"/" の無いディレクトリはいつも "/" 付きへ
+    /// 転送し、一覧の無いディレクトリは 403 にし、文字コードを勝手に付けない
+    pub like_nginx: bool,
     pub allow_dotfiles: bool,
     pub headers: HeaderRules,
     /// 先に当たったものに従う。どれにも当たらなければ許可する
@@ -338,6 +349,8 @@ impl Default for Route {
             cache_control: "max-age=3600".into(),
             default_type: None,
             types: None,
+            charset: None,
+            like_nginx: false,
             allow_dotfiles: false,
             headers: HeaderRules::default(),
             access: Vec::new(),
@@ -379,11 +392,20 @@ impl AccessRule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Charset {
+    pub name: String,
+    /// 足す対象の種類。"*" はすべて
+    pub types: Vec<String>,
+}
+
 /// 静的ファイルの置き場所。
 #[derive(Clone, Debug, PartialEq)]
 pub enum Root {
     /// この下に、リクエストのパス全体を足す
     Under(String),
+    /// Under と同じ。場所はリクエストごとに決まる
+    Computed(Template),
     /// path に当たった部分を、directory で置き換える
     Alias { directory: String, path: String },
 }

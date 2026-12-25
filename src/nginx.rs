@@ -162,9 +162,21 @@ fn class(pattern: &[u8], byte: u8) -> Option<(bool, usize)> {
 
 /// ファイルを読み、include を中身で置き換える。
 pub fn read(path: &Path) -> Result<Vec<Directive>, Vec<String>> {
+    read_with(path, "").map(|read| read.directives)
+}
+
+pub struct Read {
+    pub directives: Vec<Directive>,
+    /// 読んだ順のファイルと中身
+    pub files: Vec<(PathBuf, String)>,
+}
+
+/// `globals` は `nginx -g` の命令。ファイルの前に書いてあるものとして扱う。
+pub fn read_with(path: &Path, globals: &str) -> Result<Read, Vec<String>> {
+    let mut all = parse(globals, "-g").map_err(|e| vec![e])?;
     let mut reader = Reader {
         directory: base_directory(path),
-        files: 0,
+        files: Vec::new(),
         size: 0,
         errors: Vec::new(),
     };
@@ -173,16 +185,24 @@ pub fn read(path: &Path) -> Result<Vec<Directive>, Vec<String>> {
         Vec::new()
     });
     if reader.errors.is_empty() {
-        Ok(directives)
+        all.extend(directives);
+        Ok(Read {
+            directives: all,
+            files: reader.files,
+        })
     } else {
         Err(reader.errors)
     }
 }
 
+pub fn parse(text: &str, file: &str) -> Result<Vec<Directive>, String> {
+    Lexer::new(text, file.into()).directives(0)
+}
+
 struct Reader {
     /// include の相対パスの起点。最初のファイルのあるディレクトリ
     directory: PathBuf,
-    files: usize,
+    files: Vec<(PathBuf, String)>,
     size: u64,
     errors: Vec<String>,
 }
@@ -203,9 +223,8 @@ impl Reader {
             let reason = text.split(" (os error").next().unwrap_or_default();
             format!("{shown}: cannot read config file: {reason}")
         };
-        self.files += 1;
         self.size += fs::metadata(path).map_err(failed)?.len();
-        if depth > MAX_DEPTH || self.files > MAX_FILES || self.size > MAX_SIZE {
+        if depth > MAX_DEPTH || self.files.len() >= MAX_FILES || self.size > MAX_SIZE {
             return Err(format!(
                 "{shown}: too many or too large includes (does a file include itself?)"
             ));
@@ -213,7 +232,9 @@ impl Reader {
         let bytes = fs::read(path).map_err(failed)?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: not a UTF-8 file"))?;
         let mut lexer = Lexer::new(&text, shown.into());
-        let directives = lexer.directives(0)?;
+        let directives = lexer.directives(0);
+        self.files.push((path.to_owned(), text));
+        let directives = directives?;
         Ok(self.resolve(directives, depth))
     }
 
@@ -257,7 +278,7 @@ impl Reader {
                 Err(e) => {
                     self.errors.push(e);
                     // 自分自身を include していると、同じ誤りを限りなく繰り返す
-                    if self.files > MAX_FILES || depth >= MAX_DEPTH {
+                    if self.files.len() >= MAX_FILES || depth >= MAX_DEPTH {
                         break;
                     }
                 }

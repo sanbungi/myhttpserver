@@ -294,6 +294,7 @@ fn push_servers(
         tls: Some(Tls {
             cert: tls.text("cert").unwrap_or_default(),
             key: tls.text("key").unwrap_or_default(),
+            reject: false,
             tls13_only: tls.text("min_version").is_some_and(|m| m.ends_with("1.3")),
         }),
         http3: host.flag("http3", false).then_some(Http3 {

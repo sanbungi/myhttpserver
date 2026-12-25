@@ -13,6 +13,8 @@ use std::time::Duration;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::watch;
 
+use crate::privileges::Identity;
+
 /// ブロックする処理のスレッドの、全体での上限
 const MAX_BLOCKING: usize = 512;
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -49,8 +51,8 @@ impl Drop for Counted {
 }
 
 impl Cores {
-    /// count は 1 以上。
-    pub fn start(count: usize) -> io::Result<Self> {
+    /// count は 1 以上。user があれば、その権限で動かす。
+    pub fn start(count: usize, user: Option<&Identity>) -> io::Result<Self> {
         let mut started = Self {
             cores: Vec::new(),
             next: AtomicUsize::new(0),
@@ -67,7 +69,12 @@ impl Cores {
                 connections: Arc::default(),
             });
             let mut stop = started.stop.subscribe();
+            // ブロックする処理のスレッドは、このスレッドが作るので権限を引き継ぐ
+            let user = user.cloned();
             let run = move || {
+                if let Some(user) = user {
+                    user.assume_or_abort();
+                }
                 CURRENT.set(index);
                 let _ = runtime.block_on(stop.wait_for(|stop| *stop));
                 // ファイルの読み取りなど、止められない処理を待ち続けない
@@ -122,7 +129,7 @@ mod tests {
     #[test]
     fn connections_are_spread_and_stay_on_their_thread() {
         assert_eq!(current(), usize::MAX);
-        let cores = Cores::start(3).unwrap();
+        let cores = Cores::start(3, None).unwrap();
         let (sender, receiver) = mpsc::channel();
         let release = watch::Sender::new(false);
         let open = |cores: &Cores| {

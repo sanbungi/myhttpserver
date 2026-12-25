@@ -27,7 +27,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::sign::CertifiedKey;
 
 use crate::admin::{AdminSocket, BindError};
 use crate::balancer::Balancer;
@@ -43,6 +42,7 @@ use crate::multiplex::CLOSE_TIMEOUT;
 use crate::names::Names;
 use crate::net::normalize;
 pub use crate::pipeline::Dump;
+use crate::privileges::{self, Keeper};
 use crate::proxy::Balancers;
 use crate::response_cache::ResponseCache;
 use crate::router::Routes;
@@ -69,6 +69,8 @@ pub struct ServeOptions {
     pub debug_ip_table: bool,
     /// 管理ソケットが使用中でも起動する (`--port` での起動)
     pub admin_optional: bool,
+    /// 待ち受けを始めたら 1 度だけ呼ぶ
+    pub started: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 /// 停止するまで戻らない。終了コードを返す。
@@ -93,12 +95,28 @@ pub fn run(options: ServeOptions) -> u8 {
     raise_file_limit();
     // 設定の管理と HTTP/3 を受け持つ。ほかの待ち受けと接続は Cores に任せる
     let threads = config.global.worker_processes.clamp(1, MAX_THREADS);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .enable_all()
-        .build();
-    let started = runtime.and_then(|runtime| Ok((runtime, Arc::new(Cores::start(threads)?))));
-    let (runtime, cores) = match started {
+    let user = config.global.user.clone();
+    let start = || {
+        if let Some(user) = &user {
+            let changed = privileges::as_user(Some(user), || ());
+            changed.map_err(|e| {
+                io::Error::other(format!("cannot change to the user \"{}\": {e}", user.name))
+            })?;
+        }
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(threads).enable_all();
+        if let Some(user) = user.clone() {
+            builder.on_thread_start(move || user.assume_or_abort());
+        }
+        let runtime = builder.build()?;
+        let keeper = Keeper::start(runtime.handle().clone())?;
+        Ok::<_, io::Error>((
+            runtime,
+            keeper,
+            Arc::new(Cores::start(threads, user.as_ref())?),
+        ))
+    };
+    let (runtime, keeper, cores) = match start() {
         Ok(started) => started,
         Err(e) => {
             error!("Cannot start: {e}");
@@ -106,7 +124,7 @@ pub fn run(options: ServeOptions) -> u8 {
             return 1;
         }
     };
-    let code = runtime.block_on(serve(options, config, cores.clone()));
+    let code = runtime.block_on(serve(options, config, keeper, cores.clone()));
     // ファイルの読み取りなど、止められない処理を待ち続けない
     runtime.shutdown_timeout(Duration::from_secs(1));
     drop(cores);
@@ -218,11 +236,13 @@ struct Server {
     state: Mutex<State>,
     reloading: AtomicBool,
     stop: watch::Sender<bool>,
+    keeper: Keeper,
     cores: Arc<Cores>,
     this: Weak<Server>,
 }
 
-async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
+/// 権限を下げていないスレッドで動かす。
+async fn serve(mut options: ServeOptions, config: Config, keeper: Keeper, cores: Arc<Cores>) -> u8 {
     let admin = match bind_admin(&config.global.admin, options.admin_optional) {
         Ok(admin) => admin,
         Err(message) => {
@@ -233,13 +253,25 @@ async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
     let signals = [
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
+        signal(SignalKind::quit()),
         signal(SignalKind::hangup()),
+        signal(SignalKind::user_defined1()),
+        signal(SignalKind::user_defined2()),
     ];
-    let [Ok(mut terminate), Ok(mut interrupt), Ok(mut hangup)] = signals else {
+    let [
+        Ok(mut terminate),
+        Ok(mut interrupt),
+        Ok(mut quit),
+        Ok(mut hangup),
+        Ok(mut reopen),
+        Ok(mut upgrade),
+    ] = signals
+    else {
         error!("Cannot start: signal handlers are not available");
         return 1;
     };
 
+    let started = options.started.take();
     let config = Arc::new(config);
     let server = Arc::new_cyclic(|this| Server {
         started: Instant::now(),
@@ -256,6 +288,7 @@ async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
         }),
         reloading: AtomicBool::new(false),
         stop: watch::Sender::new(false),
+        keeper,
         cores,
         this: this.clone(),
     });
@@ -263,14 +296,27 @@ async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
         error!("Cannot start: {}", errors.join("; "));
         return 1;
     }
+    if let Some(started) = started {
+        started();
+    }
     let control = server.clone();
-    let admin = admin.map(|admin| tokio::spawn(async move { admin.serve(control).await }));
+    // ソケットを消せるのは、作ったときの権限を持つこのスレッドだけなので、持っておく
+    let admin = admin.map(|admin| {
+        let admin = Arc::new(admin);
+        let serving = admin.clone();
+        let task = tokio::spawn(async move { serving.serve(control).await });
+        (admin, task)
+    });
 
     let mut stop = server.stop.subscribe();
     loop {
         tokio::select! {
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
+            _ = quit.recv() => break,
+            // logrotate がファイルを動かした後に送ってくる
+            _ = reopen.recv() => logging::reopen(),
+            _ = upgrade.recv() => warn!("Replacing the executable (SIGUSR2) is not supported"),
             _ = stop.wait_for(|stop| *stop) => break,
             _ = hangup.recv() => {
                 let server = server.clone();
@@ -288,7 +334,7 @@ async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
     tokio::pin!(retired);
     tokio::select! {
         () = &mut retired => {}
-        _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} } } => {
+        _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {}, _ = quit.recv() => {} } } => {
             warn!("Second stop signal; closing connections");
             for running in &server.state.lock().unwrap().running {
                 running.phase.send_replace(Phase::Killed);
@@ -297,9 +343,10 @@ async fn serve(options: ServeOptions, config: Config, cores: Arc<Cores>) -> u8 {
         }
     }
     // ソケットが消えるのを stop コマンドが待っているので、接続を閉じた後に捨てる
-    if let Some(admin) = admin {
-        admin.abort();
-        let _ = admin.await;
+    if let Some((admin, task)) = admin {
+        task.abort();
+        let _ = task.await;
+        drop(admin);
     }
     0
 }
@@ -337,7 +384,8 @@ struct Member<'a> {
     config: &'a config::Server,
     site: Arc<Site>,
     alive: mpsc::Sender<Infallible>,
-    certificate: Option<Arc<CertifiedKey>>,
+    /// 平文なら None
+    certificate: Option<tls::Certificate>,
 }
 
 impl Server {
@@ -347,9 +395,7 @@ impl Server {
         let prepared = config.clone();
         // autoindex の走査や証明書の読み取りで、ほかの接続を待たせない
         let prepare = move || server.prepare(prepared);
-        let prepared = tokio::task::spawn_blocking(prepare)
-            .await
-            .map_err(|e| vec![e.to_string()])??;
+        let prepared = self.keeper.run(prepare).await.map_err(|e| vec![e])??;
 
         let mut state = self.state.lock().unwrap();
         // 準備している間に停止が始まっていたら、もう待ち受けを増やさない
@@ -651,7 +697,10 @@ impl Server {
         let load = move || {
             let config = (server.options.load)()?;
             match check_files(&config) {
-                errors if errors.is_empty() => Ok(config),
+                errors if errors.is_empty() => {
+                    let warnings = file_warnings(&config);
+                    Ok((config, warnings))
+                }
                 errors => Err(ConfigError(errors)),
             }
         };
@@ -659,15 +708,13 @@ impl Server {
             message: "invalid configuration".into(),
             errors,
         };
-        let config = tokio::task::spawn_blocking(load)
-            .await
-            .map_err(|e| invalid(vec![e.to_string()]))?
-            .map_err(|ConfigError(errors)| invalid(errors))?;
+        let loaded = self.keeper.run(load).await.map_err(|e| invalid(vec![e]))?;
+        let (config, mut warnings) = loaded.map_err(|ConfigError(errors)| invalid(errors))?;
 
-        let mut warnings = file_warnings(&config);
         let old = self.state.lock().unwrap().config.clone();
         for (changed, name) in [
             (old.global.admin != config.global.admin, "admin"),
+            (old.global.user != config.global.user, "user"),
             (
                 old.global.worker_processes != config.global.worker_processes,
                 "worker_processes",
@@ -683,9 +730,12 @@ impl Server {
             message: "new servers failed to start; keeping the old configuration".into(),
             errors,
         })?;
-        if let Err(e) = logging::init(&logging) {
+        let opened = self.keeper.run(move || logging::init(&logging)).await;
+        if let Err(e) = opened.and_then(|opened| opened.map_err(|e| e.to_string())) {
             warnings.push(format!("cannot open the log: {e}"));
         }
+        // nginx と同じく、名前を変えられたログからも移る
+        logging::reopen();
         info!("Reloaded configuration (generation {generation})");
         Ok(json!({"generation": generation, "warnings": warnings}))
     }

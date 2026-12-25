@@ -8,8 +8,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
+import time
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -56,6 +59,7 @@ http {{
         ~^/legacy/   /legacy-home;
     }}
     map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }}
+    map $arg_m $mapped {{ default "from map"; }}
 
     upstream app {{
         least_conn;
@@ -79,6 +83,8 @@ server {
     add_header X-Server main;
 
     if ($moved) { return 301 $moved; }
+    set $picked "@DIRECTORY@/$arg_root";
+    if ($arg_root = "") { set $picked "@DIRECTORY@/other"; }
 
     location / { }
     location = /exact { return 200 "exact $uri\n"; }
@@ -139,6 +145,25 @@ server {
     location /named/ { try_files $uri @app; }
     location @app { proxy_pass http://app; add_header X-Via named; }
     location /gone/ { try_files $uri =410; }
+    location /list/ { autoindex on; }
+    location ^~ /charset/ { charset koi8-r; }
+    location ^~ /charset/off/ { charset off; }
+    location ^~ /charset/more/ { charset utf-8; charset_types text/css; }
+    location /epoch/ { expires epoch; }
+    location /past/ { expires -1; }
+    location /far/ { expires max; add_header Cache-Control "public"; }
+    location /picked/ {
+        root $picked;
+        location ~ \.php$ {
+            include fastcgi_params;
+            fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+            fastcgi_pass FCGI;
+        }
+    }
+    location /picked/try/ { root $picked; try_files $uri $uri/ /prefix/none; }
+    location /mapped { return 200 "$mapped"; }
+    location /mapped/set { set $mapped "from set"; return 200 "$mapped"; }
+    location /unasked/ { auth_request off; }
 
     location /nested/ {
         add_header X-Level outer;
@@ -318,13 +343,26 @@ SITE_FILES = {
     "site/typed/a.html": "other",
     "other/a.txt": "other a",
     "other/deep/b.html": "other b",
+    "site/list/x.txt": "listed",
+    "site/unasked/x.html": "unasked",
+    "site/charset/a.html": "koi8",
+    "site/charset/a.css": "koi8",
+    "site/charset/off/a.html": "bytes",
+    "site/charset/more/a.html": "utf-8",
+    "site/charset/more/a.css": "utf-8",
+    "site/epoch/index.html": "epoch",
+    "site/past/index.html": "past",
+    "site/far/index.html": "far",
+    "other/picked/index.html": "picked other",
+    "other/picked/try/dir/index.html": "tried",
+    "second/picked/index.html": "picked second",
 }
 
 
 def configuration(directory, port, origin, fcgi):
     def fill(text):
         text = text.replace("PORT", str(port)).replace("ORIGIN", str(origin))
-        return text.replace("FCGI", fcgi)
+        return text.replace("FCGI", fcgi).replace("@DIRECTORY@", str(directory))
 
     write_tree(
         directory,
@@ -436,6 +474,36 @@ CASES = [
     (("/named/there.html",), 200, "named there", {"X-Via": None}),
     (("/named/else",), 200, '"path": "/named/else"', {"X-Via": "named"}),
     (("/gone/x",), 410, None, {}),
+    # "/" の無いディレクトリをそのまま返すと、相対リンクが壊れる
+    (("/try/dir",), 301, None, {"Location": "/try/dir/"}),
+    (("/try/dir?a=1",), 301, None, {"Location": "/try/dir/?a=1"}),
+    (("/try/file.html/",), 200, "prefix /prefix/fallback [from=/try/file.html/]", {}),
+    (("/try/",), 403, None, {}),
+    (("/list",), 301, None, {"Location": "/list/"}),
+    (("/list/",), 200, None, {}),
+    (("/tree/data",), 301, None, {"Location": "/tree/data/"}),
+    # 文字コードは、設定に書かれたときだけ付ける
+    (("/try/file.html",), 200, None, {"Content-Type": "text/html"}),
+    (("/style.css",), 200, None, {"Content-Type": "text/css"}),
+    (("/exact",), 200, None, {"Content-Type": "text/plain"}),
+    (("/charset/a.html",), 200, None, {"Content-Type": "text/html; charset=koi8-r"}),
+    (("/charset/a.css",), 200, None, {"Content-Type": "text/css"}),
+    (("/charset/off/a.html",), 200, None, {"Content-Type": "text/html"}),
+    (("/charset/more/a.html",), 200, None, {"Content-Type": "text/html; charset=utf-8"}),
+    (("/charset/more/a.css",), 200, None, {"Content-Type": "text/css; charset=utf-8"}),
+    (("/epoch/",), 200, "epoch", {"Expires": "Thu, 01 Jan 1970 00:00:01 GMT"}),
+    (("/past/",), 200, "past", {"Cache-Control": "no-cache"}),
+    (("/far/",), 200, "far", {"Cache-Control": "max-age=315360000, public"}),
+    # 変数で決まる root
+    (("/picked/",), 200, "picked other", {}),
+    (("/picked/?root=second",), 200, "picked second", {}),
+    (("/picked/none?root=second",), 404, None, {}),
+    (("/picked/try/dir/",), 200, "tried", {}),
+    (("/picked/try/dir",), 301, None, {"Location": "/picked/try/dir/"}),
+    (("/picked/x.php?root=second",), 200, '/second/picked/x.php"', {}),
+    (("/mapped",), 200, "from map", {}),
+    (("/mapped/set",), 200, "from set", {}),
+    (("/unasked/x.html",), 200, "unasked", {}),
     (("/nested/x",), 200, "outer", {"X-Level": "outer"}),
     (("/nested/x.txt",), 200, "nested text", {"X-Level": "outer"}),
     (("/nested/deep/x",), 200, "deep", {}),
@@ -515,15 +583,29 @@ def test_behaves_as_configured(ports, case):
                 params.pop(name, None)
             text = params
         shown = {}
-        for name in ("Location", "Content-Type", "X-Server", "X-Static", "X-Regex", "X-Level"):
+        for name in (
+            "Location",
+            "Content-Type",
+            "Cache-Control",
+            "X-Server",
+            "X-Static",
+            "X-Regex",
+            "X-Level",
+        ):
             shown[name] = response.getheader(name)
+        expires = response.getheader("Expires")
+        if expires is not None:
+            # 比べる 2 つを受け取るまでに、1 秒は進みうる
+            date = parsedate_to_datetime(expires).timestamp()
+            shown["Expires"] = round((date - time.time()) / 60) if date > 1e9 else date
         # nginx は絶対 URL で、このサーバーはパスで答える
         prefix = "http://example.test"
         for start in (f"{prefix}:{own_port}/", f"{prefix}/"):
             if (shown["Location"] or "").startswith(start):
                 shown["Location"] = "/" + shown["Location"][len(start) :]
-        kind = (shown["Content-Type"] or "").split(";")[0]
-        shown["Content-Type"] = kind if status == 200 else None
+        # 一覧とエラーページは、それぞれのサーバーが作る
+        own_page = status != 200 or "Index of" in answer[2]
+        shown["Content-Type"] = None if own_page else shown["Content-Type"]
         return status, shown, text
 
     expected = comparable(ask(other, *request), other, theirs)
@@ -567,7 +649,10 @@ def test_keepalive_and_other_ignored_settings_are_reported(tmp_path, origin):
         ("location / { } location / { }", 'duplicate location "/"'),
         ("location ~ ( { }", "invalid regular expression"),
         ("limit_req zone=none;", 'unknown limit_req_zone "none"'),
-        ("root $host;", 'variables in "root"'),
+        ("root /srv/$host; autoindex on;", 'does not work with variables in "root"'),
+        ("location / { root $document_root/a; }", '"root" refers to itself'),
+        ("source_charset koi8-r; charset utf-8;", "converting between character sets"),
+        ("set $uri /a;", '"$uri" cannot be changed'),
         ("include none.conf;", 'cannot include "none.conf"'),
     ],
 )
@@ -646,6 +731,72 @@ server {{
         with urllib.request.urlopen(f"http://localhost:{port}/a", context=context) as response:
             assert response.read() == b"secure on https"
             assert response.headers["Strict-Transport-Security"] == "max-age=63072000"
+
+
+def test_a_computed_root_stays_inside(tmp_path):
+    write_tree(tmp_path, {"sites/a/x.txt": "a", "x.txt": "outside"})
+    port = free_port()
+    text = f"""
+server {{
+    listen 127.0.0.1:{port};
+    location / {{ root {tmp_path}/sites/$arg_site; }}
+    location /free {{ root $arg_site; }}
+    location /check {{
+        root {tmp_path}/sites/$arg_site;
+        if (-f $document_root/x.txt) {{ return 200 "found"; }}
+        return 200 "none";
+    }}
+}}
+"""
+    with run_server(text, tmp_path, port, name="site.conf"):
+        assert ask(port, "/x.txt?site=a")[2] == "a"
+        for site in ("..", "a/../..", "../sites/a", "none", "a%00"):
+            assert ask(port, f"/x.txt?site={site}")[0] == 404, site
+            assert ask(port, f"/free?site={site}")[0] == 404, site
+        assert ask(port, "/check?site=a")[2] == "found"
+        assert ask(port, "/check?site=..")[2] == "none"
+
+
+def test_a_server_without_a_certificate_can_refuse_handshakes(tmp_path, origin):
+    """nginx-proxy が書き出す形。"""
+    import ssl
+
+    make_self_signed_cert(tmp_path)
+    port, secure = free_port(), free_port()
+    text = f"""
+upstream *.wild.test-8f6e {{ server 127.0.0.1:{origin}; }}
+server {{
+    listen 127.0.0.1:{port};
+    listen 127.0.0.1:{secure} ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+    return 503;
+}}
+server {{
+    listen 127.0.0.1:{port};
+    listen 127.0.0.1:{secure} ssl;
+    server_name *.wild.test;
+    ssl_certificate server.crt;
+    ssl_certificate_key server.key;
+    location / {{ proxy_pass http://*.wild.test-8f6e; }}
+}}
+"""
+    context = ssl._create_unverified_context()
+
+    def handshake(name):
+        with socket.create_connection(("127.0.0.1", secure), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=name) as stream:
+                return stream.version()
+
+    with run_server(text, tmp_path, port, name="site.conf"):
+        assert ask(port, "/", {"Host": "other.test"})[0] == 503
+        status, _, body = ask(port, "/a", {"Host": "x.wild.test"})
+        assert (status, json.loads(body)["path"]) == (200, "/a")
+        assert json.loads(body)["headers"]["host"] == "*.wild.test-8f6e"
+        assert handshake("x.wild.test") == "TLSv1.3"
+        for name in ("other.test", None):
+            with pytest.raises((ssl.SSLError, ConnectionError)):
+                handshake(name)
 
 
 @pytest.mark.skipif(not os.path.isdir("/etc/nginx"), reason="nginx is not installed")

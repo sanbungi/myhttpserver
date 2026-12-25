@@ -7,7 +7,7 @@ use crate::http::{Request, Response};
 use crate::site::Site;
 use crate::static_files::content_type;
 use crate::target::Target;
-use crate::vars::{Scope, Template, TooComplex};
+use crate::vars::{DocumentRoot, Scope, Template, TooComplex};
 
 /// 命令を実行した後にすること。
 pub enum Step {
@@ -22,7 +22,7 @@ pub enum Step {
 pub struct Context<'a> {
     pub request: &'a Request,
     pub site: &'a Site,
-    pub root: &'a [u8],
+    pub root: DocumentRoot<'a>,
     /// root に置き換わる、パスの先頭の部分
     pub replaced: &'a [u8],
     pub types: Option<&'a Types>,
@@ -212,10 +212,16 @@ pub fn try_files<'a>(
 ) -> Result<Target, &'a Fallback> {
     for candidate in &files.candidates {
         let path = candidate.eval(&context.scope(target));
-        let Some(mut found) = target.replaced(&path, target.query.clone()) else {
+        // "$uri/" の最後の "/" は、ディレクトリを探す印。"/docs" へのリクエストに "/docs/" の
+        // 中身を返すと相対リンクが壊れるので、見つけた後のパスには残さない
+        let is_directory = candidate.ends_with_slash();
+        let place = path.strip_suffix(b"/").filter(|_| is_directory);
+        let found = target.replaced(place.unwrap_or(&path), target.query.clone());
+        // "/file.txt/" というファイルは無い
+        let Some(mut found) = found.filter(|t| is_directory || !t.trailing_slash) else {
             continue;
         };
-        let wanted = |meta: std::fs::Metadata| match path.ends_with(b"/") {
+        let wanted = |meta: std::fs::Metadata| match is_directory {
             true => meta.is_dir(),
             false => meta.is_file(),
         };

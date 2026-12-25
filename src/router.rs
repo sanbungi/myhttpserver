@@ -13,7 +13,7 @@ use memchr::memmem;
 use crate::auth::Users;
 use crate::autoindex::Listings;
 use crate::compress::Encoding;
-use crate::config::{self, Action, ErrorPage, Fallback, Matcher, TryFiles};
+use crate::config::{self, Action, ErrorPage, Fallback, Matcher, Root, TryFiles};
 use crate::control::Purge;
 use crate::fastcgi_handler::{FastCgiRoute, Outcome};
 use crate::gate::Gate;
@@ -26,8 +26,8 @@ use crate::rules::{self, Context, Step};
 use crate::site::Site;
 use crate::stats::Origin as OriginKind;
 use crate::target::Target;
-use crate::vars::{self, Scope, TooComplex};
-use crate::{admin, static_files};
+use crate::vars::{self, DocumentRoot, Scope, TooComplex};
+use crate::{admin, privileges, static_files};
 
 /// これ以下の応答は、送り終わる前でも upstream の枠を返す
 const SMALL_BODY: usize = 64 * 1024;
@@ -117,7 +117,13 @@ impl Routes {
             let handler = match &route.action {
                 Action::Static => {
                     let place = static_files::listing_root(route, server);
-                    Handler::Static(place.map(|(dir, url)| Listings::scan(&dir, &url)))
+                    let scan = |(directory, url): (String, String)| {
+                        // 権限を下げた後では読めないものを、一覧に載せない
+                        let scan = || Listings::scan(&directory, &url);
+                        privileges::as_user(global.user.as_ref(), scan)
+                    };
+                    let listings = place.map(scan).transpose();
+                    Handler::Static(listings.map_err(|e| format!("cannot list files: {e}"))?)
                 }
                 Action::Proxy(backend) => Handler::Origin {
                     origin: Origin::Proxy(Box::new(Proxy::new(
@@ -474,7 +480,7 @@ impl Visit<'_> {
         Context {
             request: &self.request,
             site: self.site,
-            root: static_files::root_of(&route.config, &self.site.server).as_bytes(),
+            root: static_files::root_of(&route.config, &self.site.server),
             replaced: static_files::replaced_by_root(&route.config).as_bytes(),
             types: route.config.types.as_deref(),
         }
@@ -535,7 +541,9 @@ impl Visit<'_> {
             None => Context {
                 request: &self.request,
                 site,
-                root: site.server.root.as_deref().unwrap_or_default().as_bytes(),
+                root: DocumentRoot::Fixed(
+                    site.server.root.as_deref().unwrap_or_default().as_bytes(),
+                ),
                 replaced: b"",
                 types: None,
             }
@@ -547,9 +555,10 @@ impl Visit<'_> {
 
     /// try_files の結果。Err は、どれも無いときの行き先。
     fn try_files(&self, route: &Route, files: &TryFiles) -> Result<Target, Fallback> {
-        let (config, server) = (&route.config, &self.site.server);
-        let locate = |t: &Target| static_files::locate(config, server, t);
-        let found = rules::try_files(files, &self.context(route), &self.target, locate);
+        let context = self.context(route);
+        let root = context.scope(&self.target).root();
+        let locate = |t: &Target| static_files::locate(&route.config, &root, t);
+        let found = rules::try_files(files, &context, &self.target, locate);
         found.map_err(Clone::clone)
     }
 
@@ -593,6 +602,14 @@ impl Visit<'_> {
             Step::Next => {}
             Step::Find => return Err(Next::Find),
             Step::Respond(response) => return Ok(*response),
+        }
+        if matches!(config.root, Some(Root::Computed(_))) {
+            let context = self.context(route);
+            let root = context.scope(&self.target).root();
+            if !static_files::is_usable_root(&root) {
+                info!("refused the document root {}", root.escape_ascii());
+                return Ok(Response::new(404));
+            }
         }
         let too_large = |limit| self.request.body.len() as u64 > limit;
         if config.max_body_size.is_some_and(too_large) {
@@ -639,7 +656,9 @@ impl Visit<'_> {
             && let Some(index) = {
                 let route = route.clone();
                 let find = move |visit: &mut Visit| {
-                    static_files::find_index(&route.config, &visit.site.server, &visit.target)
+                    let context = visit.context(&route);
+                    let root = context.scope(&visit.target).root();
+                    static_files::find_index(&route.config, &root, &visit.target)
                 };
                 self.blocking(find).await.flatten()
             }
@@ -778,8 +797,10 @@ impl Visit<'_> {
         let config = &route.config;
         match &route.handler {
             Handler::Static(listings) => {
-                let listings = listings.as_ref();
-                static_files::serve(request, target, config, listings, self.encoding, site).await
+                let (listings, encoding) = (listings.as_ref(), self.encoding);
+                let context = self.context(route);
+                let root = context.scope(target).root();
+                static_files::serve(request, target, config, &root, listings, encoding, site).await
             }
             Handler::Origin { .. } => match &config.cache {
                 // 切り替えた後の通信は保存できない
@@ -858,7 +879,7 @@ async fn forward(request: &Request, target: &Target, route: &Route, site: &Site)
         return Response::new(503).with("Retry-After", "1");
     };
     let scope = Scope {
-        root: static_files::root_of(&route.config, &site.server).as_bytes(),
+        root: static_files::root_of(&route.config, &site.server),
         replaced: static_files::replaced_by_root(&route.config).as_bytes(),
         ..Scope::new(request, target, &site.server)
     };
@@ -873,7 +894,8 @@ async fn forward(request: &Request, target: &Target, route: &Route, site: &Site)
         Origin::FastCgi(fastcgi) => match fastcgi.serve(request, &scope).await {
             Outcome::Static => {
                 // 応答キャッシュは圧縮前の応答を持つので、圧縮版の ETag を付けさせない
-                static_files::serve(request, target, &route.config, None, None, site).await
+                let root = scope.root();
+                static_files::serve(request, target, &route.config, &root, None, None, site).await
             }
             Outcome::Local(response) => response,
             Outcome::Origin { response, ok } => {

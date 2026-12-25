@@ -9,10 +9,10 @@ use log::info;
 use memchr::memmem;
 
 use crate::compress::{self, Encoding, Level, compress};
-use crate::config::{AddHeader, HeaderRules};
+use crate::config::{AddHeader, Charset, HeaderRules};
 use crate::http::{
-    Body, Peer, Request, Response, Variants, Version, any_etag_matches, byte_table, is_control,
-    reason,
+    Body, Headers, Peer, Request, Response, Variants, Version, any_etag_matches, byte_table,
+    is_control, reason,
 };
 use crate::logging::Record;
 use crate::router::{self, Handled, Route};
@@ -241,6 +241,21 @@ async fn apply_compression(response: &mut Response, encoding: Encoding, site: &S
     response.headers.push("Content-Encoding", encoding.name());
 }
 
+fn add_charset(headers: &mut Headers, charset: &Charset) {
+    let Some(kind) = headers
+        .get("content-type")
+        .filter(|kind| !kind.contains(&b';'))
+    else {
+        return;
+    };
+    let is_kind = |t: &String| t == "*" || t.as_bytes().eq_ignore_ascii_case(kind.trim_ascii());
+    // 圧縮済みの中身は、設定とは別のところで作られている
+    if charset.types.iter().any(is_kind) && !headers.contains("content-encoding") {
+        let kind = [&kind[..], b"; charset=", charset.name.as_bytes()].concat();
+        headers.set("Content-Type", kind);
+    }
+}
+
 fn add_common_headers(
     response: &mut Response,
     site: &Site,
@@ -249,6 +264,9 @@ fn add_common_headers(
 ) {
     if response.status == 405 && !response.headers.contains("allow") {
         response.headers.push("Allow", "GET, HEAD");
+    }
+    if let Some(charset) = route.and_then(|r| r.config.charset.as_ref()) {
+        add_charset(&mut response.headers, charset);
     }
     let headers = &mut response.headers;
     for name in ["server", "content-length", "date"] {

@@ -52,6 +52,8 @@
   - `balancer.rs`: Upstream pools: balancing, health checks, sticky sessions.
   - `rules.rs`, `vars.rs`: Rewrite rules, `try_files` and `$variables`, shared by HCL and nginx configs.
   - `nginx.rs`, `nginx_import.rs`: Read nginx configs. A directive that is not supported must be an error, never skipped.
+  - `privileges.rs`: Drops root on the threads that handle requests. Never run request work on the `Keeper` thread.
+  - `nginx_command.rs`: Command line used when the binary is started as `nginx` (drop-in replacement).
   - `config_loader.rs`: Parses and validates HCL2 / JSON into `config.rs`. A new key needs both.
 - `tests/harness.py`: Starts a server from an HCL string for tests that need their own config. `tests/fcgi_responder.py`: Fake FastCGI application.
 - `tests/conftest.py`
